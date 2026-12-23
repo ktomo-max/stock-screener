@@ -849,7 +849,7 @@ def render_header(snapshot_df: pd.DataFrame) -> None:
         f"""
         <style>
           .block-container {{
-            padding-top: 1.6rem;
+            padding-top: 4rem;
             padding-bottom: 2rem;
           }}
           .app-header {{
