@@ -836,17 +836,124 @@ def render_watchlist_tab() -> None:
 # ---------------------------------------------------------------------------
 # メインエントリーポイント
 # ---------------------------------------------------------------------------
+def render_header(snapshot_df: pd.DataFrame) -> None:
+    """モダンでコンパクトなトップヘッダーを描画する。"""
+    latest_date = (
+        snapshot_df["date"].max()
+        if not snapshot_df.empty and "date" in snapshot_df.columns
+        else "—"
+    )
+    count_label = f"{len(snapshot_df)} 銘柄" if not snapshot_df.empty else "未取得"
+
+    st.markdown(
+        f"""
+        <style>
+          .block-container {{
+            padding-top: 1.6rem;
+            padding-bottom: 2rem;
+          }}
+          .app-header {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+            padding: 0 0 0.85rem 0;
+            margin-bottom: 0.9rem;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+          }}
+          .app-header-left {{
+            display: flex;
+            align-items: center;
+            gap: 0.7rem;
+          }}
+          .app-logo {{
+            width: 30px;
+            height: 30px;
+            border-radius: 8px;
+            background: linear-gradient(135deg, #2563eb 0%, #06b6d4 100%);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 2px 10px rgba(37, 99, 235, 0.28);
+            flex-shrink: 0;
+          }}
+          .app-title-group {{
+            display: flex;
+            flex-direction: column;
+            line-height: 1.2;
+          }}
+          .app-title {{
+            font-size: 1.15rem;
+            font-weight: 700;
+            letter-spacing: -0.015em;
+            margin: 0;
+          }}
+          .app-subtitle {{
+            font-size: 0.76rem;
+            opacity: 0.65;
+            margin-top: 0.12rem;
+          }}
+          .app-badges {{
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+          }}
+          .app-badge {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            font-size: 0.72rem;
+            font-weight: 500;
+            padding: 0.28rem 0.65rem;
+            border-radius: 999px;
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: rgba(148, 163, 184, 0.08);
+            letter-spacing: 0.01em;
+            white-space: nowrap;
+          }}
+          .status-dot {{
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background-color: #22c55e;
+            box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+          }}
+        </style>
+        <div class="app-header">
+          <div class="app-header-left">
+            <div class="app-logo" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                   stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"></polyline>
+                <polyline points="16 7 22 7 22 13"></polyline>
+              </svg>
+            </div>
+            <div class="app-title-group">
+              <div class="app-title">JP Stock Screener</div>
+              <div class="app-subtitle">日本株スクリーニング・テクニカル分析</div>
+            </div>
+          </div>
+          <div class="app-badges">
+            <span class="app-badge"><span class="status-dot"></span>自動更新 平日 18:17 JST</span>
+            <span class="app-badge">{count_label} · {latest_date}</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def main() -> None:
     st.set_page_config(
-        page_title="日本株データ分析ダッシュボード",
-        page_icon="📈",
+        page_title="JP Stock Screener",
+        page_icon="📊",
         layout="wide",
     )
 
-    st.title("📈 日本株データ分析ダッシュボード")
-    st.caption("GitHub Actions で毎日自動取得した CSV データをもとに、スクリーニング・テクニカル分析を行います。")
-
     snapshot_df, history_df = load_data()
+    render_header(snapshot_df)
     filters = render_sidebar(snapshot_df, history_df)
 
     tab_list, tab_analysis, tab_detail, tab_watchlist = st.tabs(
