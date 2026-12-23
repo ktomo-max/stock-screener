@@ -1,0 +1,882 @@
+"""日本株スクリーニング＆分析ダッシュボード（Streamlit）。
+
+data/latest_snapshot.csv と data/stock_history.csv を読み込み、
+サイドバーのスクリーニング条件による絞り込み、一覧・分析・個別詳細表示を行う。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+from fetch_data import (
+    DEFAULT_BACKFILL_DAYS,
+    JST,
+    atomic_write_csv,
+    fetch_single_ticker,
+    upsert_history_and_snapshot,
+)
+
+# ---------------------------------------------------------------------------
+# パス・定数定義
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+WATCHLIST_PATH = DATA_DIR / "watchlist.csv"
+SNAPSHOT_PATH = DATA_DIR / "latest_snapshot.csv"
+HISTORY_PATH = DATA_DIR / "stock_history.csv"
+FETCH_SCRIPT = BASE_DIR / "fetch_data.py"
+WATCHLIST_COLUMNS = ["code", "name", "sector", "note"]
+
+NUMERIC_COLS = [
+    "close",
+    "volume",
+    "change_pct",
+    "per",
+    "pbr",
+    "dividend_yield_pct",
+    "market_cap",
+    "roe_pct",
+    "ma25",
+    "ma75",
+    "ma25_dev_pct",
+    "ma75_dev_pct",
+    "rsi14",
+    "volume_ratio_25d",
+]
+
+DISPLAY_COL_LABELS = {
+    "date": "基準日",
+    "code": "コード",
+    "name": "銘柄名",
+    "sector": "業種",
+    "close": "終値(円)",
+    "volume": "出来高",
+    "change_pct": "前日比(%)",
+    "per": "PER(倍)",
+    "pbr": "PBR(倍)",
+    "dividend_yield_pct": "配当利回り(%)",
+    "market_cap_oku": "時価総額(億円)",
+    "roe_pct": "ROE(%)",
+    "ma25_dev_pct": "25日乖離率(%)",
+    "ma75_dev_pct": "75日乖離率(%)",
+    "rsi14": "RSI(14)",
+    "volume_ratio_25d": "出来高倍率(25日)",
+}
+
+
+# ---------------------------------------------------------------------------
+# 環境判定・データ読み込み
+# ---------------------------------------------------------------------------
+def is_cloud_environment() -> bool:
+    """Streamlit Community Cloud 等のクラウド実行環境かどうかを判定する。"""
+    if os.environ.get("IS_CLOUD", "").lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("STREAMLIT_SHARING_MODE"):
+        return True
+    if Path("/mount/src").exists():
+        return True
+    if os.environ.get("HOSTNAME", "").startswith("streamlit"):
+        return True
+    return False
+
+
+def _prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """CSV読み込み後の型整形と表示用補助列の付与を行う。"""
+    out = df.copy()
+    for col in ("date", "code", "name", "sector", "fetched_at"):
+        if col in out.columns:
+            out[col] = out[col].fillna("").astype(str).str.strip()
+    if "code" in out.columns:
+        out["code"] = out["code"].str.upper()
+
+    for col in NUMERIC_COLS:
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+
+    if "market_cap" in out.columns:
+        out["market_cap_oku"] = (out["market_cap"] / 1e8).round(1)
+    else:
+        out["market_cap_oku"] = pd.NA
+    return out
+
+
+@st.cache_data(show_spinner=False)
+def load_csv(path_str: str, mtime: float) -> pd.DataFrame:
+    """CSVをキャッシュ付きで読み込む（ファイル更新時刻をキャッシュキーに含める）。"""
+    df = pd.read_csv(
+        path_str,
+        dtype={"date": str, "code": str, "name": str, "sector": str, "fetched_at": str},
+        encoding="utf-8-sig",
+    )
+    return _prepare_dataframe(df)
+
+
+def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """最新スナップショットと履歴CSVを読み込む。存在しない場合は空DataFrameを返す。"""
+    snapshot_df = (
+        load_csv(str(SNAPSHOT_PATH), SNAPSHOT_PATH.stat().st_mtime)
+        if SNAPSHOT_PATH.exists() and SNAPSHOT_PATH.stat().st_size > 0
+        else pd.DataFrame()
+    )
+    history_df = (
+        load_csv(str(HISTORY_PATH), HISTORY_PATH.stat().st_mtime)
+        if HISTORY_PATH.exists() and HISTORY_PATH.stat().st_size > 0
+        else pd.DataFrame()
+    )
+    return snapshot_df, history_df
+
+
+# ---------------------------------------------------------------------------
+# スクリーニング処理
+# ---------------------------------------------------------------------------
+def apply_range_filter(
+    df: pd.DataFrame,
+    col: str,
+    low: float | None = None,
+    high: float | None = None,
+    include_missing: bool = True,
+) -> pd.Series:
+    """指定列の上下限フィルタを boolean Series で返す（欠損値の扱いを制御可能）。"""
+    if col not in df.columns:
+        return pd.Series(True, index=df.index)
+
+    series = pd.to_numeric(df[col], errors="coerce")
+    mask = pd.Series(True, index=df.index)
+    if low is not None:
+        mask &= series >= low
+    if high is not None:
+        mask &= series <= high
+
+    if include_missing:
+        mask |= series.isna()
+    else:
+        mask &= series.notna()
+    return mask
+
+
+def apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
+    """サイドバー条件で DataFrame を絞り込む。"""
+    if df.empty:
+        return df
+
+    inc_na = filters["include_missing"]
+    mask = pd.Series(True, index=df.index)
+
+    if filters["use_per"]:
+        mask &= apply_range_filter(df, "per", high=filters["per_max"], include_missing=inc_na)
+    if filters["use_pbr"]:
+        mask &= apply_range_filter(df, "pbr", high=filters["pbr_max"], include_missing=inc_na)
+    if filters["use_div"]:
+        mask &= apply_range_filter(
+            df, "dividend_yield_pct", low=filters["div_min"], include_missing=inc_na
+        )
+    if filters["use_roe"]:
+        mask &= apply_range_filter(df, "roe_pct", low=filters["roe_min"], include_missing=inc_na)
+    if filters["use_vol"]:
+        mask &= apply_range_filter(df, "volume", low=filters["vol_min"], include_missing=inc_na)
+    if filters["use_vol_ratio"]:
+        mask &= apply_range_filter(
+            df, "volume_ratio_25d", low=filters["vol_ratio_min"], include_missing=inc_na
+        )
+
+    mask &= apply_range_filter(
+        df,
+        "rsi14",
+        low=filters["rsi_range"][0],
+        high=filters["rsi_range"][1],
+        include_missing=inc_na,
+    )
+    mask &= apply_range_filter(
+        df,
+        "ma25_dev_pct",
+        low=filters["ma25_range"][0],
+        high=filters["ma25_range"][1],
+        include_missing=inc_na,
+    )
+    mask &= apply_range_filter(
+        df,
+        "ma75_dev_pct",
+        low=filters["ma75_range"][0],
+        high=filters["ma75_range"][1],
+        include_missing=inc_na,
+    )
+
+    if filters["sectors"]:
+        mask &= df["sector"].isin(filters["sectors"])
+
+    return df[mask].copy()
+
+
+# ---------------------------------------------------------------------------
+# UI補助関数
+# ---------------------------------------------------------------------------
+def fmt_metric(value, suffix: str = "", decimals: int = 2, comma: bool = False) -> str:
+    """指標カードの値を整形する（欠損時は '—'）。"""
+    if value is None or pd.isna(value):
+        return "—"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if comma:
+        return f"{num:,.{decimals}f}{suffix}"
+    return f"{num:.{decimals}f}{suffix}"
+
+
+def render_sidebar(snapshot_df: pd.DataFrame) -> dict:
+    """サイドバーのスクリーニングUIとローカル更新ボタンを描画する。"""
+    st.sidebar.header("スクリーニング条件")
+
+    include_missing = st.sidebar.toggle(
+        "欠損値（NaN）を含む銘柄も表示する",
+        value=True,
+        help="赤字・成長株などで PER / ROE / 配当利回りが取得できない銘柄を除外せず表示します。",
+    )
+
+    st.sidebar.subheader("ファンダメンタル指標")
+    use_per = st.sidebar.checkbox("PER 上限で絞る", value=False)
+    per_max = st.sidebar.number_input(
+        "PER 上限（倍）", min_value=0.0, max_value=500.0, value=20.0, step=1.0, disabled=not use_per
+    )
+
+    use_pbr = st.sidebar.checkbox("PBR 上限で絞る", value=False)
+    pbr_max = st.sidebar.number_input(
+        "PBR 上限（倍）", min_value=0.0, max_value=50.0, value=2.0, step=0.1, disabled=not use_pbr
+    )
+
+    use_div = st.sidebar.checkbox("配当利回り 下限で絞る", value=False)
+    div_min = st.sidebar.number_input(
+        "配当利回り 下限（%）",
+        min_value=0.0,
+        max_value=20.0,
+        value=3.0,
+        step=0.1,
+        disabled=not use_div,
+    )
+
+    use_roe = st.sidebar.checkbox("ROE 下限で絞る", value=False)
+    roe_min = st.sidebar.number_input(
+        "ROE 下限（%）",
+        min_value=-100.0,
+        max_value=100.0,
+        value=10.0,
+        step=1.0,
+        disabled=not use_roe,
+    )
+
+    use_vol = st.sidebar.checkbox("出来高 下限で絞る", value=False)
+    vol_min = st.sidebar.number_input(
+        "出来高 下限（株）",
+        min_value=0,
+        max_value=100_000_000,
+        value=100_000,
+        step=50_000,
+        disabled=not use_vol,
+    )
+
+    use_vol_ratio = st.sidebar.checkbox("出来高倍率（25日）下限で絞る", value=False)
+    vol_ratio_min = st.sidebar.number_input(
+        "出来高倍率 下限（倍）",
+        min_value=0.0,
+        max_value=20.0,
+        value=1.0,
+        step=0.1,
+        disabled=not use_vol_ratio,
+    )
+
+    def _dynamic_bounds(col: str, default_low: int, default_high: int) -> tuple[int, int]:
+        if snapshot_df.empty or col not in snapshot_df.columns:
+            return default_low, default_high
+        valid = pd.to_numeric(snapshot_df[col], errors="coerce").dropna()
+        if valid.empty:
+            return default_low, default_high
+        low = min(default_low, int(math.floor(valid.min() / 10.0) * 10))
+        high = max(default_high, int(math.ceil(valid.max() / 10.0) * 10))
+        return low, high
+
+    ma25_lo, ma25_hi = _dynamic_bounds("ma25_dev_pct", -50, 50)
+    ma75_lo, ma75_hi = _dynamic_bounds("ma75_dev_pct", -60, 60)
+
+    st.sidebar.subheader("テクニカル指標")
+    rsi_range = st.sidebar.slider("RSI(14) 範囲", min_value=0, max_value=100, value=(0, 100), step=1)
+    ma25_range = st.sidebar.slider(
+        "25日移動平均乖離率（%）", min_value=ma25_lo, max_value=ma25_hi, value=(ma25_lo, ma25_hi), step=1
+    )
+    ma75_range = st.sidebar.slider(
+        "75日移動平均乖離率（%）", min_value=ma75_lo, max_value=ma75_hi, value=(ma75_lo, ma75_hi), step=1
+    )
+
+    sectors_available = (
+        sorted(s for s in snapshot_df["sector"].dropna().unique().tolist() if s)
+        if not snapshot_df.empty and "sector" in snapshot_df.columns
+        else []
+    )
+    selected_sectors = st.sidebar.multiselect("業種で絞り込み（任意）", options=sectors_available)
+
+    st.sidebar.divider()
+    st.sidebar.subheader("データ更新")
+
+    if is_cloud_environment():
+        st.sidebar.info(
+            "Streamlit Community Cloud 上では手動更新ボタンは無効化されています。"
+            "データは GitHub Actions（平日18:17 JST）で自動更新されます。"
+        )
+    else:
+        backfill_opt = st.sidebar.checkbox(
+            "過去6ヶ月分も再取得する（--backfill）",
+            value=False,
+            help="初回や履歴を補完したい場合にチェックしてください。通常更新より時間がかかります。",
+        )
+        if st.sidebar.button("今すぐデータ更新", use_container_width=True, type="primary"):
+            cmd = [sys.executable, str(FETCH_SCRIPT)]
+            if backfill_opt:
+                cmd.append("--backfill")
+            with st.sidebar.status("yfinance からデータを取得中...", expanded=True) as status:
+                result = subprocess.run(
+                    cmd,
+                    cwd=str(BASE_DIR),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if result.returncode == 0:
+                    st.cache_data.clear()
+                    status.update(label="データ更新が完了しました", state="complete", expanded=False)
+                    st.rerun()
+                else:
+                    status.update(label="データ更新に失敗しました", state="error", expanded=True)
+                    st.code(result.stderr or result.stdout or "エラー詳細なし")
+
+    return {
+        "include_missing": include_missing,
+        "use_per": use_per,
+        "per_max": per_max,
+        "use_pbr": use_pbr,
+        "pbr_max": pbr_max,
+        "use_div": use_div,
+        "div_min": div_min,
+        "use_roe": use_roe,
+        "roe_min": roe_min,
+        "use_vol": use_vol,
+        "vol_min": vol_min,
+        "use_vol_ratio": use_vol_ratio,
+        "vol_ratio_min": vol_ratio_min,
+        "rsi_range": rsi_range,
+        "ma25_range": ma25_range,
+        "ma75_range": ma75_range,
+        "sectors": selected_sectors,
+    }
+
+
+def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> None:
+    """【一覧】タブを描画する。"""
+    col1, col2, col3, col4 = st.columns(4)
+    latest_date = (
+        snapshot_df["date"].max() if not snapshot_df.empty and "date" in snapshot_df.columns else "—"
+    )
+    avg_rsi = (
+        filtered_df["rsi14"].mean()
+        if not filtered_df.empty and "rsi14" in filtered_df.columns
+        else None
+    )
+    col1.metric("最新営業日", latest_date)
+    col2.metric("登録銘柄数", f"{len(snapshot_df)} 銘柄")
+    col3.metric("条件合致数", f"{len(filtered_df)} 銘柄")
+    col4.metric("合致銘柄 平均RSI(14)", fmt_metric(avg_rsi, decimals=1))
+
+    search_query = st.text_input(
+        "銘柄コード・銘柄名で検索",
+        placeholder="例: 8031, 三井物産, 141A",
+    ).strip()
+
+    display_df = filtered_df.copy()
+    if search_query:
+        q = search_query.lower()
+        display_df = display_df[
+            display_df["code"].str.lower().str.contains(q, na=False)
+            | display_df["name"].str.lower().str.contains(q, na=False)
+        ]
+
+    display_cols = [c for c in DISPLAY_COL_LABELS if c in display_df.columns]
+    table_df = display_df[display_cols].rename(columns=DISPLAY_COL_LABELS)
+
+    st.dataframe(
+        table_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "終値(円)": st.column_config.NumberColumn(format="%,.1f"),
+            "出来高": st.column_config.NumberColumn(format="%,d"),
+            "前日比(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "PER(倍)": st.column_config.NumberColumn(format="%.2f"),
+            "PBR(倍)": st.column_config.NumberColumn(format="%.2f"),
+            "配当利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "時価総額(億円)": st.column_config.NumberColumn(format="%,.1f"),
+            "ROE(%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "25日乖離率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "75日乖離率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "RSI(14)": st.column_config.NumberColumn(format="%.1f"),
+            "出来高倍率(25日)": st.column_config.NumberColumn(format="%.2fx"),
+        },
+    )
+
+    csv_bytes = table_df.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="絞り込み結果をCSVダウンロード",
+        data=csv_bytes,
+        file_name=f"filtered_stocks_{latest_date}.csv",
+        mime="text/csv",
+    )
+
+
+def render_analysis_tab(
+    filtered_df: pd.DataFrame, history_df: pd.DataFrame, filters: dict
+) -> None:
+    """【分析】タブ（散布図・条件合致銘柄数の日次推移）を描画する。"""
+    left, right = st.columns(2)
+
+    with left:
+        st.subheader("PER vs PBR 散布図")
+        per_pbr_df = filtered_df.dropna(subset=["per", "pbr"]).copy()
+        if per_pbr_df.empty:
+            st.info("PER・PBR の両方が揃っている合致銘柄がありません。")
+        else:
+            fig_val = px.scatter(
+                per_pbr_df,
+                x="per",
+                y="pbr",
+                color="sector",
+                hover_name="name",
+                hover_data={
+                    "code": True,
+                    "per": ":.2f",
+                    "pbr": ":.2f",
+                    "dividend_yield_pct": ":.2f",
+                    "roe_pct": ":.2f",
+                    "sector": False,
+                },
+                labels={"per": "PER（倍）", "pbr": "PBR（倍）", "sector": "業種"},
+                text="code",
+            )
+            fig_val.update_traces(textposition="top center", marker=dict(size=11))
+            fig_val.update_layout(height=420, margin=dict(l=20, r=20, t=30, b=20))
+            st.plotly_chart(fig_val, use_container_width=True)
+
+    with right:
+        st.subheader("25日移動平均乖離率 vs RSI(14)")
+        tech_df = filtered_df.dropna(subset=["ma25_dev_pct", "rsi14"]).copy()
+        if tech_df.empty:
+            st.info("25日乖離率・RSI(14) の両方が揃っている合致銘柄がありません。")
+        else:
+            fig_tech = px.scatter(
+                tech_df,
+                x="ma25_dev_pct",
+                y="rsi14",
+                color="sector",
+                hover_name="name",
+                hover_data={
+                    "code": True,
+                    "ma25_dev_pct": ":.2f",
+                    "ma75_dev_pct": ":.2f",
+                    "rsi14": ":.1f",
+                    "change_pct": ":.2f",
+                    "sector": False,
+                },
+                labels={
+                    "ma25_dev_pct": "25日移動平均乖離率（%）",
+                    "rsi14": "RSI(14)",
+                    "sector": "業種",
+                },
+                text="code",
+            )
+            fig_tech.add_hline(y=70, line_dash="dash", line_color="red", annotation_text="買われすぎ (70)")
+            fig_tech.add_hline(y=30, line_dash="dash", line_color="green", annotation_text="売られすぎ (30)")
+            fig_tech.add_vline(x=0, line_dash="dot", line_color="gray")
+            fig_tech.update_traces(textposition="top center", marker=dict(size=11))
+            fig_tech.update_layout(height=420, margin=dict(l=20, r=20, t=30, b=20))
+            st.plotly_chart(fig_tech, use_container_width=True)
+
+    st.divider()
+    st.subheader("条件合致銘柄数の日次推移")
+    if history_df.empty:
+        st.info("履歴データがまだありません。")
+    else:
+        hist_filtered = apply_filters(history_df, filters)
+        all_dates = pd.DataFrame({"date": sorted(history_df["date"].dropna().unique())})
+        daily_counts = (
+            hist_filtered.groupby("date")["code"].nunique().reset_index(name="合致銘柄数")
+        )
+        trend_df = all_dates.merge(daily_counts, on="date", how="left").fillna({"合致銘柄数": 0})
+        trend_df["合致銘柄数"] = trend_df["合致銘柄数"].astype(int)
+
+        fig_trend = px.line(
+            trend_df,
+            x="date",
+            y="合致銘柄数",
+            markers=True,
+            labels={"date": "営業日", "合致銘柄数": "条件合致銘柄数"},
+        )
+        fig_trend.update_layout(height=360, margin=dict(l=20, r=20, t=20, b=20))
+        st.plotly_chart(fig_trend, use_container_width=True)
+        st.caption(
+            "※ 初回バックフィル分（過去日）は株価・テクニカル指標のみ保存されているため、"
+            "ファンダメンタル指標で絞り込みかつ欠損値除外（トグルOFF）にした場合は、財務指標が記録された日のみ集計されます。"
+        )
+
+
+def render_detail_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None:
+    """【個別詳細】タブを描画する。"""
+    if history_df.empty:
+        st.info("履歴データがまだありません。")
+        return
+
+    code_name_df = (
+        snapshot_df[["code", "name"]].drop_duplicates("code").sort_values("code")
+        if not snapshot_df.empty
+        else history_df[["code", "name"]].drop_duplicates("code").sort_values("code")
+    )
+    options = [
+        f"{row['code']} - {row['name']}" if row["name"] else row["code"]
+        for _, row in code_name_df.iterrows()
+    ]
+    selected_label = st.selectbox("銘柄を選択", options=options)
+    selected_code = selected_label.split(" - ", 1)[0]
+
+    stock_hist = history_df[history_df["code"] == selected_code].sort_values("date").copy()
+    if stock_hist.empty:
+        st.warning("選択した銘柄の履歴データが見つかりません。")
+        return
+
+    latest = stock_hist.iloc[-1]
+
+    st.markdown(f"### {latest['code']} {latest['name']}（{latest.get('sector') or '業種未設定'}）")
+    wl_df = load_watchlist_df()
+    note_matches = wl_df.loc[wl_df["code"] == selected_code, "note"]
+    stock_note = note_matches.iloc[0] if not note_matches.empty and note_matches.iloc[0] else ""
+    caption_text = f"最新基準日: {latest['date']} / 最終取得: {latest.get('fetched_at', '—')}"
+    if stock_note:
+        caption_text += f" / メモ: {stock_note}"
+    st.caption(caption_text)
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric(
+        "終値",
+        fmt_metric(latest["close"], " 円", decimals=1, comma=True),
+        delta=fmt_metric(latest["change_pct"], "%", decimals=2) if pd.notna(latest["change_pct"]) else None,
+    )
+    m2.metric("出来高", fmt_metric(latest["volume"], " 株", decimals=0, comma=True))
+    m3.metric("PER / PBR", f"{fmt_metric(latest['per'], '倍', 1)} / {fmt_metric(latest['pbr'], '倍', 2)}")
+    m4.metric("配当利回り / ROE", f"{fmt_metric(latest['dividend_yield_pct'], '%', 2)} / {fmt_metric(latest['roe_pct'], '%', 1)}")
+    m5.metric("RSI(14)", fmt_metric(latest["rsi14"], "", decimals=1))
+
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("時価総額", fmt_metric(latest.get("market_cap_oku"), " 億円", decimals=1, comma=True))
+    s2.metric("25日乖離率", fmt_metric(latest.get("ma25_dev_pct"), "%", decimals=2))
+    s3.metric("75日乖離率", fmt_metric(latest.get("ma75_dev_pct"), "%", decimals=2))
+    s4.metric("出来高倍率(25日)", fmt_metric(latest.get("volume_ratio_25d"), "x", decimals=2))
+
+    # 1. 株価 + 移動平均線
+    st.subheader("株価・移動平均線（25日 / 75日）")
+    fig_price = go.Figure()
+    fig_price.add_trace(
+        go.Scatter(x=stock_hist["date"], y=stock_hist["close"], mode="lines", name="終値", line=dict(width=2.5))
+    )
+    if stock_hist["ma25"].notna().any():
+        fig_price.add_trace(
+            go.Scatter(x=stock_hist["date"], y=stock_hist["ma25"], mode="lines", name="25日移動平均", line=dict(width=1.5, dash="dash"))
+        )
+    if stock_hist["ma75"].notna().any():
+        fig_price.add_trace(
+            go.Scatter(x=stock_hist["date"], y=stock_hist["ma75"], mode="lines", name="75日移動平均", line=dict(width=1.5, dash="dot"))
+        )
+    fig_price.update_layout(
+        height=380,
+        xaxis_title="日付",
+        yaxis_title="株価（円）",
+        hovermode="x unified",
+        margin=dict(l=20, r=20, t=20, b=20),
+    )
+    st.plotly_chart(fig_price, use_container_width=True)
+
+    # 2. 出来高 & RSI(14)
+    c_left, c_right = st.columns(2)
+    with c_left:
+        st.subheader("出来高推移")
+        fig_vol = px.bar(
+            stock_hist,
+            x="date",
+            y="volume",
+            labels={"date": "日付", "volume": "出来高（株）"},
+        )
+        fig_vol.update_layout(height=300, margin=dict(l=20, r=20, t=20, b=20))
+        st.plotly_chart(fig_vol, use_container_width=True)
+
+    with c_right:
+        st.subheader("RSI(14) 推移")
+        rsi_df = stock_hist.dropna(subset=["rsi14"])
+        if rsi_df.empty:
+            st.info("RSI(14) のデータがまだ十分に蓄積されていません。")
+        else:
+            fig_rsi = px.line(
+                rsi_df,
+                x="date",
+                y="rsi14",
+                labels={"date": "日付", "rsi14": "RSI(14)"},
+            )
+            fig_rsi.add_hline(y=70, line_dash="dash", line_color="red")
+            fig_rsi.add_hline(y=30, line_dash="dash", line_color="green")
+            fig_rsi.update_yaxes(range=[0, 100])
+            fig_rsi.update_layout(height=300, margin=dict(l=20, r=20, t=20, b=20))
+            st.plotly_chart(fig_rsi, use_container_width=True)
+
+    # 3. 財務指標（PER / PBR）の履歴推移
+    fund_hist = stock_hist.dropna(subset=["per", "pbr"], how="all")
+    if len(fund_hist) >= 2:
+        st.subheader("PER / PBR の履歴推移")
+        fig_fund = go.Figure()
+        if fund_hist["per"].notna().any():
+            fig_fund.add_trace(
+                go.Scatter(x=fund_hist["date"], y=fund_hist["per"], mode="lines+markers", name="PER(倍)")
+            )
+        if fund_hist["pbr"].notna().any():
+            fig_fund.add_trace(
+                go.Scatter(x=fund_hist["date"], y=fund_hist["pbr"], mode="lines+markers", name="PBR(倍)")
+            )
+        fig_fund.update_layout(
+            height=280, xaxis_title="日付", hovermode="x unified", margin=dict(l=20, r=20, t=20, b=20)
+        )
+        st.plotly_chart(fig_fund, use_container_width=True)
+    else:
+        st.caption("PER・PBR の履歴グラフは、日次データが2営業日以上蓄積されると表示されます。")
+
+
+def load_watchlist_df() -> pd.DataFrame:
+    """watchlist.csv を文字列型のまま読み込む。"""
+    if not WATCHLIST_PATH.exists() or WATCHLIST_PATH.stat().st_size == 0:
+        return pd.DataFrame(columns=WATCHLIST_COLUMNS)
+
+    df = pd.read_csv(
+        WATCHLIST_PATH,
+        dtype={"code": str, "name": str, "sector": str, "note": str},
+        keep_default_na=False,
+        encoding="utf-8-sig",
+    )
+    for col in WATCHLIST_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+        else:
+            df[col] = df[col].astype(str).str.strip()
+    df["code"] = df["code"].str.upper()
+    df = df[df["code"] != ""].reset_index(drop=True)
+    return df[WATCHLIST_COLUMNS]
+
+
+def save_watchlist_df(df: pd.DataFrame) -> None:
+    """watchlist.csv を UTF-8 BOM でアトミック保存する。"""
+    atomic_write_csv(df[WATCHLIST_COLUMNS], WATCHLIST_PATH)
+
+
+def remove_code_from_data_csvs(code: str) -> None:
+    """指定銘柄を stock_history.csv と latest_snapshot.csv から削除する。"""
+    for path in (HISTORY_PATH, SNAPSHOT_PATH):
+        if path.exists() and path.stat().st_size > 0:
+            df = pd.read_csv(
+                path,
+                dtype={"date": str, "code": str, "name": str, "sector": str, "fetched_at": str},
+                encoding="utf-8-sig",
+            )
+            df["code"] = df["code"].astype(str).str.strip().str.upper()
+            df = df[df["code"] != code]
+            atomic_write_csv(df, path)
+
+
+def render_watchlist_tab() -> None:
+    """【銘柄管理】タブ（watchlist.csv の確認・追加・削除）を描画する。"""
+    st.subheader("監視銘柄リスト（data/watchlist.csv）")
+
+    # st.rerun() 後に結果メッセージを表示するためのフラッシュ処理
+    flash = st.session_state.pop("watchlist_flash", None)
+    if flash:
+        level, message = flash
+        if level == "success":
+            st.success(message)
+        elif level == "warning":
+            st.warning(message)
+        else:
+            st.info(message)
+
+    wl_df = load_watchlist_df()
+
+    if is_cloud_environment():
+        st.info(
+            "Streamlit Community Cloud 上では画面からのファイル編集は無効化されています。"
+            "銘柄を追加・削除する場合は、GitHub リポジトリ上で `data/watchlist.csv` を編集してコミットしてください。"
+        )
+    else:
+        add_col, del_col = st.columns(2)
+
+        with add_col:
+            st.markdown("#### 銘柄を追加")
+            with st.form("add_stock_form", clear_on_submit=True):
+                raw_code = st.text_input("銘柄コード（必須）", placeholder="例: 9101 または 141A")
+                new_name = st.text_input("銘柄名（任意・空欄ならYahooから自動取得）", placeholder="例: 日本郵船")
+                new_sector = st.text_input("業種（任意）", placeholder="例: 海運業")
+                new_note = st.text_input("メモ（任意）", placeholder="例: 高配当チェック")
+                fetch_now = st.checkbox("追加と同時に過去6ヶ月分のデータを今すぐ取得する", value=True)
+                submitted = st.form_submit_button("監視リストに追加", type="primary", use_container_width=True)
+
+            if submitted:
+                code = raw_code.strip().upper()
+                if code.endswith(".T"):
+                    code = code[:-2]
+
+                if not code:
+                    st.error("銘柄コードを入力してください。")
+                elif code in set(wl_df["code"].tolist()):
+                    st.warning(f"銘柄コード `{code}` はすでに登録されています。")
+                else:
+                    new_row = pd.DataFrame(
+                        [
+                            {
+                                "code": code,
+                                "name": new_name.strip(),
+                                "sector": new_sector.strip(),
+                                "note": new_note.strip(),
+                            }
+                        ]
+                    )
+                    updated_wl = pd.concat([wl_df, new_row], ignore_index=True)
+                    save_watchlist_df(updated_wl)
+
+                    if fetch_now:
+                        with st.spinner(f"{code} のデータを取得中..."):
+                            try:
+                                fetched_at = datetime.now(JST).isoformat(timespec="seconds")
+                                records = fetch_single_ticker(
+                                    code=code,
+                                    display_name=new_name.strip(),
+                                    sector=new_sector.strip(),
+                                    backfill=True,
+                                    backfill_days=DEFAULT_BACKFILL_DAYS,
+                                    fetched_at=fetched_at,
+                                )
+                                upsert_history_and_snapshot(records)
+                                st.cache_data.clear()
+                                st.session_state["watchlist_flash"] = (
+                                    "success",
+                                    f"`{code}` を追加し、{len(records)}件のデータを反映しました。",
+                                )
+                                st.rerun()
+                            except Exception as err:
+                                st.session_state["watchlist_flash"] = (
+                                    "warning",
+                                    f"`{code}` は監視リストに追加しましたが、即時データ取得に失敗しました: {err}",
+                                )
+                                st.rerun()
+                    else:
+                        st.session_state["watchlist_flash"] = (
+                            "success",
+                            f"`{code}` を監視リストに追加しました。次回データ更新時に反映されます。",
+                        )
+                        st.rerun()
+
+        with del_col:
+            st.markdown("#### 銘柄を削除")
+            if wl_df.empty:
+                st.info("登録されている銘柄がありません。")
+            else:
+                del_options = [
+                    f"{row['code']} - {row['name']}" if row["name"] else row["code"]
+                    for _, row in wl_df.iterrows()
+                ]
+                with st.form("delete_stock_form"):
+                    target_label = st.selectbox("削除する銘柄", options=del_options)
+                    also_remove_data = st.checkbox(
+                        "一覧・履歴CSVからもこの銘柄のデータを削除する",
+                        value=False,
+                    )
+                    del_submitted = st.form_submit_button("選択した銘柄を削除", use_container_width=True)
+
+                if del_submitted:
+                    target_code = target_label.split(" - ", 1)[0]
+                    updated_wl = wl_df[wl_df["code"] != target_code].reset_index(drop=True)
+                    save_watchlist_df(updated_wl)
+                    if also_remove_data:
+                        remove_code_from_data_csvs(target_code)
+                        st.cache_data.clear()
+                    st.session_state["watchlist_flash"] = (
+                        "success",
+                        f"`{target_code}` を監視リストから削除しました。",
+                    )
+                    st.rerun()
+
+    st.divider()
+    st.markdown(f"#### 現在の登録銘柄（{len(wl_df)} 銘柄）")
+    st.dataframe(
+        wl_df.rename(columns={"code": "コード", "name": "銘柄名", "sector": "業種", "note": "メモ"}),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# メインエントリーポイント
+# ---------------------------------------------------------------------------
+def main() -> None:
+    st.set_page_config(
+        page_title="日本株データ分析ダッシュボード",
+        page_icon="📈",
+        layout="wide",
+    )
+
+    st.title("📈 日本株データ分析ダッシュボード")
+    st.caption("GitHub Actions で毎日自動取得した CSV データをもとに、スクリーニング・テクニカル分析を行います。")
+
+    snapshot_df, history_df = load_data()
+    filters = render_sidebar(snapshot_df)
+
+    tab_list, tab_analysis, tab_detail, tab_watchlist = st.tabs(
+        ["一覧", "分析", "個別詳細", "銘柄管理"]
+    )
+
+    if snapshot_df.empty:
+        with tab_list:
+            st.warning(
+                "データファイル（`data/latest_snapshot.csv`）がまだ作成されていません。\n\n"
+                "ローカル環境の場合は左サイドバーの「今すぐデータ更新」ボタンを押すか、"
+                "ターミナルで以下を実行してください。"
+            )
+            st.code("python fetch_data.py --backfill", language="bash")
+        with tab_analysis:
+            st.info("データがまだありません。")
+        with tab_detail:
+            st.info("データがまだありません。")
+        with tab_watchlist:
+            render_watchlist_tab()
+        return
+
+    filtered_df = apply_filters(snapshot_df, filters)
+
+    with tab_list:
+        render_list_tab(snapshot_df, filtered_df)
+    with tab_analysis:
+        render_analysis_tab(filtered_df, history_df, filters)
+    with tab_detail:
+        render_detail_tab(snapshot_df, history_df)
+    with tab_watchlist:
+        render_watchlist_tab()
+
+
+if __name__ == "__main__":
+    main()
