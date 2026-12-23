@@ -233,7 +233,7 @@ def fmt_metric(value, suffix: str = "", decimals: int = 2, comma: bool = False) 
     return f"{num:.{decimals}f}{suffix}"
 
 
-def render_sidebar(snapshot_df: pd.DataFrame) -> dict:
+def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
     """サイドバーのスクリーニングUIとローカル更新ボタンを描画する。"""
     st.sidebar.header("スクリーニング条件")
 
@@ -295,9 +295,10 @@ def render_sidebar(snapshot_df: pd.DataFrame) -> dict:
     )
 
     def _dynamic_bounds(col: str, default_low: int, default_high: int) -> tuple[int, int]:
-        if snapshot_df.empty or col not in snapshot_df.columns:
+        source_df = history_df if not history_df.empty else snapshot_df
+        if source_df.empty or col not in source_df.columns:
             return default_low, default_high
-        valid = pd.to_numeric(snapshot_df[col], errors="coerce").dropna()
+        valid = pd.to_numeric(source_df[col], errors="coerce").dropna()
         if valid.empty:
             return default_low, default_high
         low = min(default_low, int(math.floor(valid.min() / 10.0) * 10))
@@ -527,6 +528,8 @@ def render_analysis_tab(
             markers=True,
             labels={"date": "営業日", "合致銘柄数": "条件合致銘柄数"},
         )
+        max_count = max(int(trend_df["合致銘柄数"].max()), 1)
+        fig_trend.update_yaxes(dtick=1, tickformat="d", range=[0, max_count + 1])
         fig_trend.update_layout(height=360, margin=dict(l=20, r=20, t=20, b=20))
         st.plotly_chart(fig_trend, use_container_width=True)
         st.caption(
@@ -844,7 +847,7 @@ def main() -> None:
     st.caption("GitHub Actions で毎日自動取得した CSV データをもとに、スクリーニング・テクニカル分析を行います。")
 
     snapshot_df, history_df = load_data()
-    filters = render_sidebar(snapshot_df)
+    filters = render_sidebar(snapshot_df, history_df)
 
     tab_list, tab_analysis, tab_detail, tab_watchlist = st.tabs(
         ["一覧", "分析", "個別詳細", "銘柄管理"]
