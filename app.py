@@ -572,22 +572,26 @@ def render_detail_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> No
         caption_text += f" / メモ: {stock_note}"
     st.caption(caption_text)
 
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric(
-        "終値",
-        fmt_metric(latest["close"], " 円", decimals=1, comma=True),
+    r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+    r1c1.metric(
+        "終値（円）",
+        fmt_metric(latest["close"], "", decimals=1, comma=True),
         delta=fmt_metric(latest["change_pct"], "%", decimals=2) if pd.notna(latest["change_pct"]) else None,
     )
-    m2.metric("出来高", fmt_metric(latest["volume"], " 株", decimals=0, comma=True))
-    m3.metric("PER / PBR", f"{fmt_metric(latest['per'], '倍', 1)} / {fmt_metric(latest['pbr'], '倍', 2)}")
-    m4.metric("配当利回り / ROE", f"{fmt_metric(latest['dividend_yield_pct'], '%', 2)} / {fmt_metric(latest['roe_pct'], '%', 1)}")
-    m5.metric("RSI(14)", fmt_metric(latest["rsi14"], "", decimals=1))
+    r1c2.metric("出来高（株）", fmt_metric(latest["volume"], "", decimals=0, comma=True))
+    r1c3.metric("時価総額（億円）", fmt_metric(latest.get("market_cap_oku"), "", decimals=1, comma=True))
+    r1c4.metric("出来高倍率（25日）", fmt_metric(latest.get("volume_ratio_25d"), "x", decimals=2))
 
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("時価総額", fmt_metric(latest.get("market_cap_oku"), " 億円", decimals=1, comma=True))
-    s2.metric("25日乖離率", fmt_metric(latest.get("ma25_dev_pct"), "%", decimals=2))
-    s3.metric("75日乖離率", fmt_metric(latest.get("ma75_dev_pct"), "%", decimals=2))
-    s4.metric("出来高倍率(25日)", fmt_metric(latest.get("volume_ratio_25d"), "x", decimals=2))
+    r2c1, r2c2, r2c3, r2c4 = st.columns(4)
+    r2c1.metric("PER（倍）", fmt_metric(latest["per"], "", decimals=2))
+    r2c2.metric("PBR（倍）", fmt_metric(latest["pbr"], "", decimals=2))
+    r2c3.metric("配当利回り（%）", fmt_metric(latest["dividend_yield_pct"], "%", decimals=2))
+    r2c4.metric("ROE（%）", fmt_metric(latest["roe_pct"], "%", decimals=2))
+
+    r3c1, r3c2, r3c3 = st.columns(3)
+    r3c1.metric("RSI(14)", fmt_metric(latest["rsi14"], "", decimals=1))
+    r3c2.metric("25日乖離率（%）", fmt_metric(latest.get("ma25_dev_pct"), "%", decimals=2))
+    r3c3.metric("75日乖離率（%）", fmt_metric(latest.get("ma75_dev_pct"), "%", decimals=2))
 
     # 1. 株価 + 移動平均線
     st.subheader("株価・移動平均線（25日 / 75日）")
@@ -851,6 +855,27 @@ def render_header(snapshot_df: pd.DataFrame) -> None:
           .block-container {{
             padding-top: 4rem;
             padding-bottom: 2rem;
+          }}
+          [data-testid="stMetric"] {{
+            background: rgba(148, 163, 184, 0.06);
+            border: 1px solid rgba(148, 163, 184, 0.18);
+            border-radius: 10px;
+            padding: 0.7rem 0.9rem;
+          }}
+          [data-testid="stMetricLabel"] {{
+            font-size: 0.75rem !important;
+            opacity: 0.75;
+          }}
+          [data-testid="stMetricValue"] {{
+            font-size: 1.38rem !important;
+            font-weight: 600 !important;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            overflow: visible !important;
+            text-overflow: clip !important;
+          }}
+          [data-testid="stMetricDelta"] {{
+            font-size: 0.78rem !important;
           }}
           .app-header {{
             display: flex;
