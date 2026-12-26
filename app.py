@@ -25,6 +25,15 @@ from fetch_data import (
     fetch_single_ticker,
     upsert_history_and_snapshot,
 )
+from src.plan_store import (
+    STATUS_OPTIONS,
+    build_plan_view_df,
+    extract_edited_plans,
+    load_trade_plans,
+    normalize_plan_df,
+    save_trade_plans,
+    validate_plan_rows,
+)
 
 # ---------------------------------------------------------------------------
 # パス・定数定義
@@ -33,6 +42,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 WATCHLIST_PATH = DATA_DIR / "watchlist.csv"
 FAVORITES_PATH = DATA_DIR / "favorites.csv"
+TRADE_PLAN_PATH = DATA_DIR / "trade_plan.csv"
 SNAPSHOT_PATH = DATA_DIR / "latest_snapshot.csv"
 HISTORY_PATH = DATA_DIR / "stock_history.csv"
 FETCH_SCRIPT = BASE_DIR / "fetch_data.py"
@@ -1337,6 +1347,257 @@ def render_header(snapshot_df: pd.DataFrame) -> None:
     )
 
 
+def get_trade_plans() -> pd.DataFrame:
+    """セッション状態または data/trade_plan.csv からトレードプランを取得する。"""
+    if "trade_plans" not in st.session_state:
+        st.session_state["trade_plans"] = load_trade_plans(TRADE_PLAN_PATH)
+    return st.session_state["trade_plans"]
+
+
+def persist_trade_plans(plan_df: pd.DataFrame) -> bool:
+    """トレードプランを保存する。ローカル環境では data/trade_plan.csv に永続化する。"""
+    normalized = normalize_plan_df(plan_df)
+    st.session_state["trade_plans"] = normalized
+    if is_cloud_environment():
+        return False
+    save_trade_plans(normalized, TRADE_PLAN_PATH)
+    return True
+
+
+def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None:
+    """【監視プラン】タブ（購入目安・損切ライン・利確目安・RR比の管理）を描画する。"""
+    flash = st.session_state.pop("plan_flash", None)
+    if flash:
+        level, msg = flash
+        if level == "success":
+            st.success(msg)
+        elif level == "warning":
+            st.warning(msg)
+        else:
+            st.info(msg)
+
+    wl_df = load_watchlist_df()
+    plan_df = get_trade_plans()
+    view_df = build_plan_view_df(wl_df, snapshot_df, plan_df)
+
+    # KPIサマリー
+    configured_mask = (
+        view_df["entry_price"].notna()
+        | view_df["stop_loss"].notna()
+        | view_df["target_price"].notna()
+        | (view_df["memo"].astype(str).str.strip() != "")
+        | (view_df["status"] != "監視中")
+    )
+    configured_df = view_df[configured_mask]
+    buy_ready_count = int(view_df["signal"].isin(["買いゾーン", "買付接近"]).sum())
+    stop_hit_count = int((view_df["signal"] == "損切到達").sum())
+    avg_rr = view_df["rr_ratio"].dropna().mean() if view_df["rr_ratio"].notna().any() else None
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("プラン設定済み", f"{len(configured_df)} 銘柄")
+    k2.metric("買いゾーン / 接近", f"{buy_ready_count} 銘柄")
+    k3.metric("損切ライン到達", f"{stop_hit_count} 銘柄")
+    k4.metric("平均 RR比", fmt_metric(avg_rr, "x", decimals=2))
+
+    # アクションが必要な銘柄のアラートバッジ
+    alert_df = view_df[view_df["signal"].isin(["損切到達", "買いゾーン", "買付接近", "利確圏"])].copy()
+    if not alert_df.empty:
+        color_map = {
+            "danger": ("#ef4444", "rgba(239,68,68,0.12)"),
+            "success": ("#22c55e", "rgba(34,197,94,0.12)"),
+            "warning": ("#f59e0b", "rgba(245,158,11,0.12)"),
+            "info": ("#06b6d4", "rgba(6,182,212,0.12)"),
+        }
+        pills = []
+        for _, r in alert_df.iterrows():
+            border, bg = color_map.get(r["signal_severity"], ("#94a3b8", "rgba(148,163,184,0.12)"))
+            close_txt = f"{r['close']:,.1f}円" if pd.notna(r["close"]) else "—"
+            pills.append(
+                f'<span style="display:inline-flex;align-items:center;gap:0.4rem;'
+                f'padding:0.28rem 0.7rem;border-radius:999px;font-size:0.78rem;font-weight:500;'
+                f'border:1px solid {border};background:{bg};">'
+                f'<strong>{r["signal"]}</strong> {r["code"]} {r["name"]} ({close_txt})</span>'
+            )
+        st.markdown(
+            f'<div style="display:flex;flex-wrap:wrap;gap:0.45rem;margin:0.4rem 0 0.8rem 0;">'
+            f'{"".join(pills)}</div>',
+            unsafe_allow_html=True,
+        )
+
+    # フィルタ行
+    f1, f2, f3 = st.columns([2, 2, 2])
+    with f1:
+        only_configured = st.toggle("プラン設定済みのみ表示", value=False)
+    with f2:
+        status_filter = st.selectbox("ステータスで絞る", options=["すべて"] + STATUS_OPTIONS, index=0)
+    with f3:
+        plan_search = st.text_input("コード・銘柄名で絞る", key="plan_search", placeholder="例: 8306, 三井物産").strip()
+
+    show_df = view_df.copy()
+    if only_configured:
+        show_df = show_df[configured_mask]
+    if status_filter != "すべて":
+        show_df = show_df[show_df["status"] == status_filter]
+    if plan_search:
+        q = plan_search.lower()
+        show_df = show_df[
+            show_df["code"].str.lower().str.contains(q, na=False)
+            | show_df["name"].str.lower().str.contains(q, na=False)
+        ]
+
+    st.caption("`ステータス`・`購入目安(円)`・`損切ライン(円)`・`利確目安(円)`・`戦略メモ` を直接編集し、**「プランを保存」** を押してください。距離(%)・RR比・判定は保存後に自動再計算されます。")
+
+    edit_cols = [
+        "code",
+        "name",
+        "signal",
+        "status",
+        "close",
+        "entry_price",
+        "stop_loss",
+        "target_price",
+        "entry_dist_pct",
+        "stop_dist_pct",
+        "target_dist_pct",
+        "rr_ratio",
+        "memo",
+    ]
+    editable_df = show_df[edit_cols].reset_index(drop=True)
+    readonly_cols = ["code", "name", "signal", "close", "entry_dist_pct", "stop_dist_pct", "target_dist_pct", "rr_ratio"]
+
+    edited = st.data_editor(
+        editable_df,
+        use_container_width=True,
+        hide_index=True,
+        disabled=readonly_cols,
+        key="trade_plan_editor",
+        column_config={
+            "code": st.column_config.TextColumn("コード", width="small"),
+            "name": st.column_config.TextColumn("銘柄名"),
+            "signal": st.column_config.TextColumn("判定", width="small"),
+            "status": st.column_config.SelectboxColumn("ステータス", options=STATUS_OPTIONS, required=True),
+            "close": st.column_config.NumberColumn("現在値(円)", format="%,.1f"),
+            "entry_price": st.column_config.NumberColumn("購入目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
+            "stop_loss": st.column_config.NumberColumn("損切ライン(円)", min_value=0.0, step=10.0, format="%,.1f"),
+            "target_price": st.column_config.NumberColumn("利確目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
+            "entry_dist_pct": st.column_config.NumberColumn("買付まで(%)", format="%+.1f%%"),
+            "stop_dist_pct": st.column_config.NumberColumn("損切まで(%)", format="%+.1f%%"),
+            "target_dist_pct": st.column_config.NumberColumn("利確まで(%)", format="%+.1f%%"),
+            "rr_ratio": st.column_config.NumberColumn("RR比", format="%.2fx"),
+            "memo": st.column_config.TextColumn("戦略メモ", width="large"),
+        },
+    )
+
+    b1, b2, _ = st.columns([1.4, 1.8, 3])
+    with b1:
+        save_clicked = st.button("プランを保存", type="primary", use_container_width=True)
+    with b2:
+        export_csv = plan_df.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "プランCSVをバックアップ",
+            data=export_csv,
+            file_name="trade_plan.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    if save_clicked:
+        # フィルタ非表示中の既存プランを保持したまま差分マージ
+        visible_codes = set(edited["code"].astype(str).str.upper().tolist())
+        hidden_plans = plan_df[~plan_df["code"].isin(visible_codes)].copy()
+        updated_visible = extract_edited_plans(edited, plan_df)
+        merged_plans = normalize_plan_df(pd.concat([hidden_plans, updated_visible], ignore_index=True))
+
+        warnings = validate_plan_rows(merged_plans)
+        persisted = persist_trade_plans(merged_plans)
+
+        if warnings:
+            st.session_state["plan_flash"] = (
+                "warning",
+                "プランを保存しましたが、以下を確認してください:\n- " + "\n- ".join(warnings),
+            )
+        elif persisted:
+            st.session_state["plan_flash"] = (
+                "success",
+                f"監視プランを `data/trade_plan.csv` に保存しました（{len(merged_plans)}銘柄）。",
+            )
+        else:
+            st.session_state["plan_flash"] = (
+                "info",
+                f"監視プランを反映しました（{len(merged_plans)}銘柄・クラウド版ではバックアップCSVをダウンロードして保管してください）。",
+            )
+        st.rerun()
+
+    if is_cloud_environment():
+        with st.expander("バックアップCSVから復元（クラウド版向け）"):
+            uploaded = st.file_uploader("trade_plan.csv をアップロード", type=["csv"], key="plan_upload")
+            if uploaded is not None:
+                try:
+                    loaded = normalize_plan_df(pd.read_csv(uploaded, encoding="utf-8-sig"))
+                    persist_trade_plans(loaded)
+                    st.session_state["plan_flash"] = ("success", f"{len(loaded)}銘柄のプランを読み込みました。")
+                    st.rerun()
+                except Exception as err:
+                    st.error(f"CSVの読み込みに失敗しました: {err}")
+
+    # 個別プランのチャート可視化
+    if not configured_df.empty and not history_df.empty:
+        st.divider()
+        st.subheader("価格ラインの可視化")
+        chart_options = [
+            f"{r['code']} - {r['name']}（{r['signal']}）"
+            for _, r in configured_df.iterrows()
+        ]
+        selected_chart = st.selectbox("確認する銘柄", options=chart_options, key="plan_chart_select")
+        chart_code = selected_chart.split(" - ", 1)[0]
+        plan_row = configured_df[configured_df["code"] == chart_code].iloc[0]
+        stock_hist = history_df[history_df["code"] == chart_code].sort_values("date").copy()
+
+        if not stock_hist.empty:
+            fig_plan = go.Figure()
+            fig_plan.add_trace(
+                go.Scatter(
+                    x=stock_hist["date"],
+                    y=stock_hist["close"],
+                    mode="lines",
+                    name="終値",
+                    line=dict(width=2.4, color="#38bdf8"),
+                )
+            )
+            if pd.notna(plan_row["entry_price"]):
+                fig_plan.add_hline(
+                    y=float(plan_row["entry_price"]),
+                    line_dash="dash",
+                    line_color="#22c55e",
+                    annotation_text=f"購入目安 {plan_row['entry_price']:,.1f}円",
+                    annotation_position="top left",
+                )
+            if pd.notna(plan_row["stop_loss"]):
+                fig_plan.add_hline(
+                    y=float(plan_row["stop_loss"]),
+                    line_dash="dash",
+                    line_color="#ef4444",
+                    annotation_text=f"損切ライン {plan_row['stop_loss']:,.1f}円",
+                    annotation_position="bottom left",
+                )
+            if pd.notna(plan_row["target_price"]):
+                fig_plan.add_hline(
+                    y=float(plan_row["target_price"]),
+                    line_dash="dot",
+                    line_color="#06b6d4",
+                    annotation_text=f"利確目安 {plan_row['target_price']:,.1f}円",
+                    annotation_position="top right",
+                )
+            fig_plan.update_layout(
+                height=380,
+                xaxis_title="日付",
+                yaxis_title="株価（円）",
+                hovermode="x unified",
+                margin=dict(l=20, r=20, t=28, b=20),
+            )
+            st.plotly_chart(fig_plan, use_container_width=True)
+
+
 def main() -> None:
     st.set_page_config(
         page_title="JP Stock Screener",
@@ -1348,8 +1609,8 @@ def main() -> None:
     render_header(snapshot_df)
     filters = render_sidebar(snapshot_df, history_df)
 
-    tab_list, tab_compare, tab_analysis, tab_detail, tab_watchlist = st.tabs(
-        ["一覧", "比較", "分析", "個別詳細", "銘柄管理"]
+    tab_list, tab_plan, tab_compare, tab_analysis, tab_detail, tab_watchlist = st.tabs(
+        ["一覧", "監視プラン", "比較", "分析", "個別詳細", "銘柄管理"]
     )
 
     if snapshot_df.empty:
@@ -1360,6 +1621,8 @@ def main() -> None:
                 "ターミナルで以下を実行してください。"
             )
             st.code("python fetch_data.py --backfill", language="bash")
+        with tab_plan:
+            render_plan_tab(snapshot_df, history_df)
         with tab_compare:
             st.info("データがまだありません。")
         with tab_analysis:
@@ -1374,6 +1637,8 @@ def main() -> None:
 
     with tab_list:
         render_list_tab(snapshot_df, filtered_df)
+    with tab_plan:
+        render_plan_tab(snapshot_df, history_df)
     with tab_compare:
         render_compare_tab(snapshot_df, history_df)
     with tab_analysis:
