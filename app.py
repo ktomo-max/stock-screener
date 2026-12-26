@@ -165,29 +165,50 @@ def apply_range_filter(
     return mask
 
 
+def _read_favorites_from_query_params() -> set[str] | None:
+    """URLクエリパラメータ ?fav=CODE1,CODE2 からお気に入りを読み込む。未指定なら None。"""
+    if "fav" not in st.query_params:
+        return None
+    raw = str(st.query_params.get("fav", "") or "")
+    return {c.strip().upper() for c in raw.split(",") if c.strip()}
+
+
+def _write_favorites_to_query_params(favs: set[str]) -> None:
+    """お気に入りをURLクエリパラメータ ?fav=... に自動同期する。"""
+    if favs:
+        st.query_params["fav"] = ",".join(sorted(favs))
+    elif "fav" in st.query_params:
+        del st.query_params["fav"]
+
+
 def get_favorites() -> set[str]:
-    """セッション状態または data/favorites.csv からお気に入り銘柄コード集合を取得する。"""
+    """セッション状態・URLパラメータ・data/favorites.csv からお気に入り銘柄コード集合を取得する。"""
     if "favorites" not in st.session_state:
-        favs: set[str] = set()
-        if FAVORITES_PATH.exists() and FAVORITES_PATH.stat().st_size > 0:
-            try:
-                df = pd.read_csv(FAVORITES_PATH, dtype={"code": str}, encoding="utf-8-sig")
-                if "code" in df.columns:
-                    favs = {
-                        c.strip().upper()
-                        for c in df["code"].fillna("").astype(str).tolist()
-                        if c.strip()
-                    }
-            except Exception:
-                favs = set()
+        qp_favs = _read_favorites_from_query_params()
+        if qp_favs is not None:
+            favs = qp_favs
+        else:
+            favs = set()
+            if FAVORITES_PATH.exists() and FAVORITES_PATH.stat().st_size > 0:
+                try:
+                    df = pd.read_csv(FAVORITES_PATH, dtype={"code": str}, encoding="utf-8-sig")
+                    if "code" in df.columns:
+                        favs = {
+                            c.strip().upper()
+                            for c in df["code"].fillna("").astype(str).tolist()
+                            if c.strip()
+                        }
+                except Exception:
+                    favs = set()
         st.session_state["favorites"] = favs
     return st.session_state["favorites"]
 
 
 def save_favorites(favs: set[str]) -> bool:
-    """お気に入り集合を更新する。ローカル環境では favorites.csv に永続化する。"""
+    """お気に入り集合を更新する。URLに自動同期し、ローカルでは favorites.csv にも保存する。"""
     cleaned = {c.strip().upper() for c in favs if c.strip()}
     st.session_state["favorites"] = cleaned
+    _write_favorites_to_query_params(cleaned)
     if is_cloud_environment():
         return False
     fav_df = pd.DataFrame({"code": sorted(cleaned)})
@@ -980,14 +1001,14 @@ def render_watchlist_tab() -> None:
             new_favs = {inv_fav_map[lbl] for lbl in selected_fav_labels}
             persisted = save_favorites(new_favs)
             msg = (
-                f"お気に入りを保存しました（{len(new_favs)}銘柄）。"
+                f"お気に入りを保存しました（{len(new_favs)}銘柄）。URLと data/favorites.csv に同期済みです。"
                 if persisted
-                else f"お気に入りを更新しました（{len(new_favs)}銘柄・クラウド版はセッション内のみ保持）。"
+                else f"お気に入りをURLに自動保存しました（{len(new_favs)}銘柄）。このURLをブックマークすると次回も復元されます。"
             )
             st.session_state["watchlist_flash"] = ("success", msg)
             st.rerun()
         if is_cloud_environment():
-            st.caption("※ Streamlit Community Cloud 上ではページを閉じるとリセットされるため、永続化する場合は GitHub の `data/favorites.csv` に保存してください。")
+            st.caption("※ クラウド版はお気に入りを **URLパラメータ（`?fav=...`）に自動保存** します。更新（F5）しても消えず、URLをブックマークすればスマホ・PCどちらでもそのまま復元されます。")
 
     st.divider()
     st.subheader("監視銘柄リスト（data/watchlist.csv）")
