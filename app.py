@@ -32,6 +32,7 @@ from fetch_data import (
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 WATCHLIST_PATH = DATA_DIR / "watchlist.csv"
+FAVORITES_PATH = DATA_DIR / "favorites.csv"
 SNAPSHOT_PATH = DATA_DIR / "latest_snapshot.csv"
 HISTORY_PATH = DATA_DIR / "stock_history.csv"
 FETCH_SCRIPT = BASE_DIR / "fetch_data.py"
@@ -164,6 +165,47 @@ def apply_range_filter(
     return mask
 
 
+def get_favorites() -> set[str]:
+    """セッション状態または data/favorites.csv からお気に入り銘柄コード集合を取得する。"""
+    if "favorites" not in st.session_state:
+        favs: set[str] = set()
+        if FAVORITES_PATH.exists() and FAVORITES_PATH.stat().st_size > 0:
+            try:
+                df = pd.read_csv(FAVORITES_PATH, dtype={"code": str}, encoding="utf-8-sig")
+                if "code" in df.columns:
+                    favs = {
+                        c.strip().upper()
+                        for c in df["code"].fillna("").astype(str).tolist()
+                        if c.strip()
+                    }
+            except Exception:
+                favs = set()
+        st.session_state["favorites"] = favs
+    return st.session_state["favorites"]
+
+
+def save_favorites(favs: set[str]) -> bool:
+    """お気に入り集合を更新する。ローカル環境では favorites.csv に永続化する。"""
+    cleaned = {c.strip().upper() for c in favs if c.strip()}
+    st.session_state["favorites"] = cleaned
+    if is_cloud_environment():
+        return False
+    fav_df = pd.DataFrame({"code": sorted(cleaned)})
+    atomic_write_csv(fav_df, FAVORITES_PATH)
+    return True
+
+
+def toggle_favorite(code: str) -> None:
+    """指定銘柄のお気に入り状態を反転して保存する。"""
+    code_norm = code.strip().upper()
+    favs = set(get_favorites())
+    if code_norm in favs:
+        favs.remove(code_norm)
+    else:
+        favs.add(code_norm)
+    save_favorites(favs)
+
+
 def apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
     """サイドバー条件で DataFrame を絞り込む。"""
     if df.empty:
@@ -214,6 +256,10 @@ def apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
     if filters["sectors"]:
         mask &= df["sector"].isin(filters["sectors"])
 
+    if filters.get("favorites_only"):
+        favs = get_favorites()
+        mask &= df["code"].isin(favs)
+
     return df[mask].copy()
 
 
@@ -236,6 +282,13 @@ def fmt_metric(value, suffix: str = "", decimals: int = 2, comma: bool = False) 
 def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
     """サイドバーのスクリーニングUIとローカル更新ボタンを描画する。"""
     st.sidebar.header("スクリーニング条件")
+
+    fav_count = len(get_favorites())
+    favorites_only = st.sidebar.toggle(
+        f"お気に入りのみ表示（★ {fav_count}）",
+        value=False,
+        help="★マークを付けた銘柄だけに絞り込みます。",
+    )
 
     include_missing = st.sidebar.toggle(
         "欠損値（NaN）を含む銘柄も表示する",
@@ -361,6 +414,7 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
 
     return {
         "include_missing": include_missing,
+        "favorites_only": favorites_only,
         "use_per": use_per,
         "per_max": per_max,
         "use_pbr": use_pbr,
@@ -410,13 +464,16 @@ def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> Non
         ]
 
     display_cols = [c for c in DISPLAY_COL_LABELS if c in display_df.columns]
+    favs = get_favorites()
     table_df = display_df[display_cols].rename(columns=DISPLAY_COL_LABELS)
+    table_df.insert(0, "★", display_df["code"].map(lambda c: "★" if c in favs else ""))
 
     st.dataframe(
         table_df,
         use_container_width=True,
         hide_index=True,
         column_config={
+            "★": st.column_config.TextColumn(width="small"),
             "終値(円)": st.column_config.NumberColumn(format="%,.1f"),
             "出来高": st.column_config.NumberColumn(format="%,d"),
             "前日比(%)": st.column_config.NumberColumn(format="%+.2f%%"),
@@ -438,6 +495,156 @@ def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> Non
         data=csv_bytes,
         file_name=f"filtered_stocks_{latest_date}.csv",
         mime="text/csv",
+    )
+
+
+def render_compare_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None:
+    """【比較】タブ（複数銘柄の株価・指標を並べて比較）を描画する。"""
+    if snapshot_df.empty or history_df.empty:
+        st.info("比較できるデータがまだありません。")
+        return
+
+    favs = get_favorites()
+    sorted_snap = snapshot_df.sort_values("code").copy()
+    code_to_label = {
+        row["code"]: (
+            f"{'★ ' if row['code'] in favs else ''}{row['code']} - {row['name']}"
+            if row["name"]
+            else f"{'★ ' if row['code'] in favs else ''}{row['code']}"
+        )
+        for _, row in sorted_snap.iterrows()
+    }
+    label_to_code = {v: k for k, v in code_to_label.items()}
+    all_labels = list(code_to_label.values())
+
+    # デフォルト選択：お気に入りがあればお気に入り、なければ代表的な上位4銘柄
+    if favs:
+        default_codes = [c for c in sorted(favs) if c in code_to_label][:6]
+    else:
+        preferred = ["8031", "8058", "8306", "7203"]
+        default_codes = [c for c in preferred if c in code_to_label]
+        if len(default_codes) < 2:
+            default_codes = sorted_snap["code"].head(4).tolist()
+    default_labels = [code_to_label[c] for c in default_codes]
+
+    c_sel, c_period, c_mode = st.columns([3, 1, 2])
+    with c_sel:
+        selected_labels = st.multiselect(
+            "比較する銘柄を選択（複数可）",
+            options=all_labels,
+            default=default_labels,
+            placeholder="銘柄を選んで並べて比較...",
+        )
+    with c_period:
+        period_choice = st.selectbox("表示期間", options=["全期間", "3ヶ月", "1ヶ月"], index=0)
+    with c_mode:
+        chart_mode = st.radio(
+            "縦軸の表示",
+            options=["基準日 = 100（騰落率比較）", "株価（円）"],
+            horizontal=True,
+        )
+
+    selected_codes = [label_to_code[lbl] for lbl in selected_labels]
+    if not selected_codes:
+        st.info("上のボックスから比較したい銘柄を1つ以上選択してください。")
+        return
+
+    comp_hist = history_df[history_df["code"].isin(selected_codes)].copy()
+    comp_hist["date_dt"] = pd.to_datetime(comp_hist["date"], errors="coerce")
+    comp_hist = comp_hist.dropna(subset=["date_dt", "close"]).sort_values(["code", "date_dt"])
+
+    if period_choice != "全期間" and not comp_hist.empty:
+        days = 90 if period_choice == "3ヶ月" else 30
+        cutoff = comp_hist["date_dt"].max() - pd.Timedelta(days=days)
+        comp_hist = comp_hist[comp_hist["date_dt"] >= cutoff]
+
+    if comp_hist.empty:
+        st.warning("選択した期間に比較可能なデータがありません。")
+        return
+
+    # 基準日=100 の指数化と期間騰落率の計算
+    period_returns: dict[str, float] = {}
+    comp_hist["display_label"] = comp_hist["code"] + " " + comp_hist["name"].fillna("")
+    normalized_frames = []
+    for code, grp in comp_hist.groupby("code"):
+        grp = grp.sort_values("date_dt").copy()
+        base_close = float(grp["close"].iloc[0])
+        last_close = float(grp["close"].iloc[-1])
+        if base_close > 0:
+            grp["normalized"] = (grp["close"] / base_close) * 100.0
+            period_returns[code] = round(((last_close - base_close) / base_close) * 100.0, 2)
+        else:
+            grp["normalized"] = pd.NA
+            period_returns[code] = float("nan")
+        normalized_frames.append(grp)
+    plot_df = pd.concat(normalized_frames, ignore_index=True)
+
+    y_col = "normalized" if chart_mode.startswith("基準日") else "close"
+    y_title = "相対パフォーマンス（開始日=100）" if y_col == "normalized" else "終値（円）"
+
+    st.subheader("株価推移の比較")
+    fig_cmp = px.line(
+        plot_df,
+        x="date",
+        y=y_col,
+        color="display_label",
+        labels={"date": "日付", y_col: y_title, "display_label": "銘柄"},
+    )
+    if y_col == "normalized":
+        fig_cmp.add_hline(y=100, line_dash="dot", line_color="gray")
+    fig_cmp.update_layout(
+        height=420,
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=20, r=20, t=40, b=20),
+    )
+    st.plotly_chart(fig_cmp, use_container_width=True)
+
+    st.subheader("指標の横並び比較")
+    comp_snap = snapshot_df[snapshot_df["code"].isin(selected_codes)].copy()
+    comp_snap["期間騰落率(%)"] = comp_snap["code"].map(period_returns)
+    comp_snap["★"] = comp_snap["code"].map(lambda c: "★" if c in favs else "")
+
+    cols_order = [
+        "★",
+        "code",
+        "name",
+        "sector",
+        "close",
+        "change_pct",
+        "期間騰落率(%)",
+        "per",
+        "pbr",
+        "dividend_yield_pct",
+        "roe_pct",
+        "rsi14",
+        "ma25_dev_pct",
+        "ma75_dev_pct",
+        "volume_ratio_25d",
+        "market_cap_oku",
+    ]
+    cols_present = [c for c in cols_order if c in comp_snap.columns]
+    cmp_table = comp_snap[cols_present].rename(columns=DISPLAY_COL_LABELS)
+
+    st.dataframe(
+        cmp_table,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "★": st.column_config.TextColumn(width="small"),
+            "終値(円)": st.column_config.NumberColumn(format="%,.1f"),
+            "前日比(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "期間騰落率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "PER(倍)": st.column_config.NumberColumn(format="%.2f"),
+            "PBR(倍)": st.column_config.NumberColumn(format="%.2f"),
+            "配当利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "ROE(%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "RSI(14)": st.column_config.NumberColumn(format="%.1f"),
+            "25日乖離率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "75日乖離率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "出来高倍率(25日)": st.column_config.NumberColumn(format="%.2fx"),
+            "時価総額(億円)": st.column_config.NumberColumn(format="%,.1f"),
+        },
     )
 
 
@@ -563,7 +770,18 @@ def render_detail_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> No
 
     latest = stock_hist.iloc[-1]
 
-    st.markdown(f"### {latest['code']} {latest['name']}（{latest.get('sector') or '業種未設定'}）")
+    head_col, fav_col = st.columns([4, 1])
+    with head_col:
+        fav_prefix = "★ " if selected_code in get_favorites() else ""
+        st.markdown(
+            f"### {fav_prefix}{latest['code']} {latest['name']}（{latest.get('sector') or '業種未設定'}）"
+        )
+    with fav_col:
+        is_fav = selected_code in get_favorites()
+        btn_label = "★ お気に入り解除" if is_fav else "☆ お気に入りに追加"
+        if st.button(btn_label, key=f"fav_btn_{selected_code}", use_container_width=True):
+            toggle_favorite(selected_code)
+            st.rerun()
     wl_df = load_watchlist_df()
     note_matches = wl_df.loc[wl_df["code"] == selected_code, "note"]
     stock_note = note_matches.iloc[0] if not note_matches.empty and note_matches.iloc[0] else ""
@@ -710,6 +928,38 @@ def remove_code_from_data_csvs(code: str) -> None:
 
 def render_watchlist_tab() -> None:
     """【銘柄管理】タブ（watchlist.csv の確認・追加・削除）を描画する。"""
+    st.subheader("お気に入り銘柄の管理（★）")
+    favs = get_favorites()
+    if wl_df.empty:
+        st.info("登録されている銘柄がありません。")
+    else:
+        fav_label_map = {
+            row["code"]: f"{row['code']} - {row['name']}" if row["name"] else row["code"]
+            for _, row in wl_df.sort_values("code").iterrows()
+        }
+        inv_fav_map = {v: k for k, v in fav_label_map.items()}
+        current_fav_labels = [fav_label_map[c] for c in sorted(favs) if c in fav_label_map]
+        with st.form("favorites_form"):
+            selected_fav_labels = st.multiselect(
+                "お気に入りに登録する銘柄を選択",
+                options=list(fav_label_map.values()),
+                default=current_fav_labels,
+            )
+            fav_save = st.form_submit_button("お気に入りを保存", type="primary")
+        if fav_save:
+            new_favs = {inv_fav_map[lbl] for lbl in selected_fav_labels}
+            persisted = save_favorites(new_favs)
+            msg = (
+                f"お気に入りを保存しました（{len(new_favs)}銘柄）。"
+                if persisted
+                else f"お気に入りを更新しました（{len(new_favs)}銘柄・クラウド版はセッション内のみ保持）。"
+            )
+            st.session_state["watchlist_flash"] = ("success", msg)
+            st.rerun()
+        if is_cloud_environment():
+            st.caption("※ Streamlit Community Cloud 上ではページを閉じるとリセットされるため、永続化する場合は GitHub の `data/favorites.csv` に保存してください。")
+
+    st.divider()
     st.subheader("監視銘柄リスト（data/watchlist.csv）")
 
     # st.rerun() 後に結果メッセージを表示するためのフラッシュ処理
@@ -981,8 +1231,8 @@ def main() -> None:
     render_header(snapshot_df)
     filters = render_sidebar(snapshot_df, history_df)
 
-    tab_list, tab_analysis, tab_detail, tab_watchlist = st.tabs(
-        ["一覧", "分析", "個別詳細", "銘柄管理"]
+    tab_list, tab_compare, tab_analysis, tab_detail, tab_watchlist = st.tabs(
+        ["一覧", "比較", "分析", "個別詳細", "銘柄管理"]
     )
 
     if snapshot_df.empty:
@@ -993,6 +1243,8 @@ def main() -> None:
                 "ターミナルで以下を実行してください。"
             )
             st.code("python fetch_data.py --backfill", language="bash")
+        with tab_compare:
+            st.info("データがまだありません。")
         with tab_analysis:
             st.info("データがまだありません。")
         with tab_detail:
@@ -1005,6 +1257,8 @@ def main() -> None:
 
     with tab_list:
         render_list_tab(snapshot_df, filtered_df)
+    with tab_compare:
+        render_compare_tab(snapshot_df, history_df)
     with tab_analysis:
         render_analysis_tab(filtered_df, history_df, filters)
     with tab_detail:
