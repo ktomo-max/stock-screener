@@ -690,68 +690,147 @@ def render_analysis_tab(
     filtered_df: pd.DataFrame, history_df: pd.DataFrame, filters: dict
 ) -> None:
     """【分析】タブ（散布図・条件合致銘柄数の日次推移）を描画する。"""
-    left, right = st.columns(2)
+    ctrl1, ctrl2, ctrl3 = st.columns(3)
+    with ctrl1:
+        show_labels = st.toggle(
+            "銘柄コードラベルを表示",
+            value=False,
+            help="銘柄数が多いと文字が重なるため、通常はOFFにしてホバーで確認するのが見やすいです。",
+        )
+    with ctrl2:
+        exclude_per_outlier = st.toggle(
+            "PER 外れ値（60倍超）を除外",
+            value=True,
+            help="PERが極端に高い銘柄によって他の銘柄が左端に寄るのを防ぎ、見やすく拡大表示します。",
+        )
+    with ctrl3:
+        show_legend = st.toggle(
+            "業種別の凡例を表示",
+            value=False,
+            help="ONにするとグラフの下に業種の色一覧を表示します（ホバーでも業種を確認できます）。",
+        )
 
-    with left:
-        st.subheader("PER vs PBR 散布図")
-        per_pbr_df = filtered_df.dropna(subset=["per", "pbr"]).copy()
-        if per_pbr_df.empty:
-            st.info("PER・PBR の両方が揃っている合致銘柄がありません。")
-        else:
-            fig_val = px.scatter(
-                per_pbr_df,
-                x="per",
-                y="pbr",
-                color="sector",
-                hover_name="name",
-                hover_data={
-                    "code": True,
-                    "per": ":.2f",
-                    "pbr": ":.2f",
-                    "dividend_yield_pct": ":.2f",
-                    "roe_pct": ":.2f",
-                    "sector": False,
-                },
-                labels={"per": "PER（倍）", "pbr": "PBR（倍）", "sector": "業種"},
-                text="code",
-            )
-            fig_val.update_traces(textposition="top center", marker=dict(size=11))
-            fig_val.update_layout(height=420, margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_val, use_container_width=True)
+    legend_cfg = dict(
+        orientation="h",
+        yanchor="top",
+        y=-0.16,
+        xanchor="left",
+        x=0,
+        title_text="",
+        font=dict(size=11),
+    )
 
-    with right:
-        st.subheader("25日移動平均乖離率 vs RSI(14)")
-        tech_df = filtered_df.dropna(subset=["ma25_dev_pct", "rsi14"]).copy()
-        if tech_df.empty:
-            st.info("25日乖離率・RSI(14) の両方が揃っている合致銘柄がありません。")
-        else:
-            fig_tech = px.scatter(
-                tech_df,
-                x="ma25_dev_pct",
-                y="rsi14",
-                color="sector",
-                hover_name="name",
-                hover_data={
-                    "code": True,
-                    "ma25_dev_pct": ":.2f",
-                    "ma75_dev_pct": ":.2f",
-                    "rsi14": ":.1f",
-                    "change_pct": ":.2f",
-                    "sector": False,
-                },
-                labels={
-                    "ma25_dev_pct": "25日移動平均乖離率（%）",
-                    "rsi14": "RSI(14)",
-                    "sector": "業種",
-                },
-                text="code",
+    st.subheader("PER vs PBR 散布図")
+    per_pbr_df = filtered_df.dropna(subset=["per", "pbr"]).copy()
+    outlier_note = ""
+    if exclude_per_outlier and not per_pbr_df.empty:
+        outliers = per_pbr_df[per_pbr_df["per"] > 60]
+        if not outliers.empty:
+            outlier_list = ", ".join(
+                f"{r['code']}({r['per']:.0f}倍)" for _, r in outliers.iterrows()
             )
-            fig_tech.add_hline(y=70, line_dash="dash", line_color="red", annotation_text="買われすぎ (70)")
-            fig_tech.add_hline(y=30, line_dash="dash", line_color="green", annotation_text="売られすぎ (30)")
-            fig_tech.add_vline(x=0, line_dash="dot", line_color="gray")
-            fig_tech.update_traces(textposition="top center", marker=dict(size=11))
-            fig_tech.update_layout(height=420, margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_tech, use_container_width=True)
+            outlier_note = f"※ 拡大表示のため PER 60倍超を除外中: {outlier_list}"
+            per_pbr_df = per_pbr_df[per_pbr_df["per"] <= 60]
+
+    if per_pbr_df.empty:
+        st.info("PER・PBR の両方が揃っている合致銘柄がありません。")
+    else:
+        fig_val = px.scatter(
+            per_pbr_df,
+            x="per",
+            y="pbr",
+            color="sector",
+            hover_name="name",
+            hover_data={
+                "code": True,
+                "sector": True,
+                "per": ":.2f",
+                "pbr": ":.2f",
+                "dividend_yield_pct": ":.2f",
+                "roe_pct": ":.2f",
+            },
+            labels={
+                "per": "PER（倍）",
+                "pbr": "PBR（倍）",
+                "sector": "業種",
+                "code": "コード",
+                "dividend_yield_pct": "配当利回り(%)",
+                "roe_pct": "ROE(%)",
+            },
+            text="code" if show_labels else None,
+        )
+        fig_val.add_hline(
+            y=1.0,
+            line_dash="dot",
+            line_color="#22c55e",
+            annotation_text="PBR 1.0倍",
+            annotation_position="top right",
+        )
+        fig_val.add_vline(
+            x=15.0,
+            line_dash="dot",
+            line_color="rgba(148,163,184,0.65)",
+            annotation_text="PER 15倍",
+            annotation_position="top left",
+        )
+        fig_val.update_traces(
+            marker=dict(size=12, opacity=0.88, line=dict(width=0.9, color="rgba(255,255,255,0.5)")),
+            textposition="top center",
+        )
+        fig_val.update_layout(
+            height=460,
+            showlegend=show_legend,
+            legend=legend_cfg,
+            margin=dict(l=20, r=20, t=24, b=80 if show_legend else 24),
+        )
+        st.plotly_chart(fig_val, use_container_width=True)
+        if outlier_note:
+            st.caption(outlier_note)
+
+    st.divider()
+    st.subheader("25日移動平均乖離率 vs RSI(14)")
+    tech_df = filtered_df.dropna(subset=["ma25_dev_pct", "rsi14"]).copy()
+    if tech_df.empty:
+        st.info("25日乖離率・RSI(14) の両方が揃っている合致銘柄がありません。")
+    else:
+        fig_tech = px.scatter(
+            tech_df,
+            x="ma25_dev_pct",
+            y="rsi14",
+            color="sector",
+            hover_name="name",
+            hover_data={
+                "code": True,
+                "sector": True,
+                "ma25_dev_pct": ":.2f",
+                "ma75_dev_pct": ":.2f",
+                "rsi14": ":.1f",
+                "change_pct": ":.2f",
+            },
+            labels={
+                "ma25_dev_pct": "25日移動平均乖離率（%）",
+                "rsi14": "RSI(14)",
+                "sector": "業種",
+                "code": "コード",
+                "ma75_dev_pct": "75日乖離率(%)",
+                "change_pct": "前日比(%)",
+            },
+            text="code" if show_labels else None,
+        )
+        fig_tech.add_hline(y=70, line_dash="dash", line_color="#ef4444", annotation_text="買われすぎ (70)")
+        fig_tech.add_hline(y=30, line_dash="dash", line_color="#22c55e", annotation_text="売られすぎ (30)")
+        fig_tech.add_vline(x=0, line_dash="dot", line_color="rgba(148,163,184,0.65)")
+        fig_tech.update_traces(
+            marker=dict(size=12, opacity=0.88, line=dict(width=0.9, color="rgba(255,255,255,0.5)")),
+            textposition="top center",
+        )
+        fig_tech.update_layout(
+            height=460,
+            showlegend=show_legend,
+            legend=legend_cfg,
+            margin=dict(l=20, r=20, t=24, b=80 if show_legend else 24),
+        )
+        st.plotly_chart(fig_tech, use_container_width=True)
 
     st.divider()
     st.subheader("条件合致銘柄数の日次推移")
