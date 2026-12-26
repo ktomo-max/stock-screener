@@ -25,6 +25,8 @@ PLAN_COLUMNS = [
     "entry_price",
     "stop_loss",
     "target_price",
+    "shares",
+    "avg_cost",
     "memo",
     "updated_at",
 ]
@@ -69,7 +71,11 @@ def normalize_plan_df(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     for col in PLAN_COLUMNS:
         if col not in out.columns:
-            out[col] = np.nan if col in ("entry_price", "stop_loss", "target_price") else ""
+            out[col] = (
+                np.nan
+                if col in ("entry_price", "stop_loss", "target_price", "shares", "avg_cost")
+                else ""
+            )
 
     out["code"] = out["code"].fillna("").astype(str).str.strip().str.upper()
     out = out[out["code"] != ""].copy()
@@ -77,9 +83,12 @@ def normalize_plan_df(df: pd.DataFrame) -> pd.DataFrame:
     out["status"] = out["status"].fillna("監視中").astype(str).str.strip()
     out.loc[~out["status"].isin(STATUS_OPTIONS), "status"] = "監視中"
 
-    for col in ("entry_price", "stop_loss", "target_price"):
+    for col in ("entry_price", "stop_loss", "target_price", "avg_cost"):
         out[col] = pd.to_numeric(out[col], errors="coerce")
         out.loc[out[col] <= 0, col] = np.nan
+
+    out["shares"] = pd.to_numeric(out["shares"], errors="coerce")
+    out.loc[out["shares"] <= 0, "shares"] = np.nan
 
     out["memo"] = out["memo"].fillna("").astype(str).str.strip()
     out["updated_at"] = out["updated_at"].fillna("").astype(str).str.strip()
@@ -267,12 +276,16 @@ def extract_edited_plans(edited_df: pd.DataFrame, existing_plan_df: pd.DataFrame
         e = _to_float_or_nan(row.get("entry_price"))
         s = _to_float_or_nan(row.get("stop_loss"))
         t = _to_float_or_nan(row.get("target_price"))
+        shares = _to_float_or_nan(row.get("shares"))
+        avg_cost = _to_float_or_nan(row.get("avg_cost"))
         memo = str(row.get("memo", "") or "").strip()
 
         has_content = (
             np.isfinite(e)
             or np.isfinite(s)
             or np.isfinite(t)
+            or np.isfinite(shares)
+            or np.isfinite(avg_cost)
             or bool(memo)
             or status != "監視中"
         )
@@ -288,6 +301,8 @@ def extract_edited_plans(edited_df: pd.DataFrame, existing_plan_df: pd.DataFrame
                 and same_num(_to_float_or_nan(prev["entry_price"]), e)
                 and same_num(_to_float_or_nan(prev["stop_loss"]), s)
                 and same_num(_to_float_or_nan(prev["target_price"]), t)
+                and same_num(_to_float_or_nan(prev.get("shares")), shares)
+                and same_num(_to_float_or_nan(prev.get("avg_cost")), avg_cost)
                 and str(prev["memo"] or "").strip() == memo
             ):
                 updated_at = str(prev["updated_at"] or now_str)
@@ -299,6 +314,8 @@ def extract_edited_plans(edited_df: pd.DataFrame, existing_plan_df: pd.DataFrame
                 "entry_price": e if np.isfinite(e) else np.nan,
                 "stop_loss": s if np.isfinite(s) else np.nan,
                 "target_price": t if np.isfinite(t) else np.nan,
+                "shares": int(shares) if np.isfinite(shares) and shares > 0 else np.nan,
+                "avg_cost": avg_cost if np.isfinite(avg_cost) and avg_cost > 0 else np.nan,
                 "memo": memo,
                 "updated_at": updated_at,
             }

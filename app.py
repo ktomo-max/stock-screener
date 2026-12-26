@@ -25,6 +25,14 @@ from fetch_data import (
     fetch_single_ticker,
     upsert_history_and_snapshot,
 )
+from src.analytics import (
+    SCREENER_PRESETS,
+    calc_days_until_earnings,
+    calc_portfolio_summary,
+    calc_position_size,
+    calc_sector_performance,
+    detect_today_signals,
+)
 from src.plan_store import (
     STATUS_OPTIONS,
     build_plan_view_df,
@@ -55,6 +63,7 @@ NUMERIC_COLS = [
     "per",
     "pbr",
     "dividend_yield_pct",
+    "payout_ratio_pct",
     "market_cap",
     "roe_pct",
     "ma25",
@@ -63,6 +72,8 @@ NUMERIC_COLS = [
     "ma75_dev_pct",
     "rsi14",
     "volume_ratio_25d",
+    "high_52w_dist_pct",
+    "low_52w_dist_pct",
 ]
 
 DISPLAY_COL_LABELS = {
@@ -76,12 +87,16 @@ DISPLAY_COL_LABELS = {
     "per": "PER(倍)",
     "pbr": "PBR(倍)",
     "dividend_yield_pct": "配当利回り(%)",
+    "payout_ratio_pct": "配当性向(%)",
     "market_cap_oku": "時価総額(億円)",
     "roe_pct": "ROE(%)",
     "ma25_dev_pct": "25日乖離率(%)",
     "ma75_dev_pct": "75日乖離率(%)",
     "rsi14": "RSI(14)",
     "volume_ratio_25d": "出来高倍率(25日)",
+    "high_52w_dist_pct": "52週高値比(%)",
+    "low_52w_dist_pct": "52週安値比(%)",
+    "next_earnings_date": "次回決算日",
 }
 
 
@@ -291,6 +306,11 @@ def apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
         favs = get_favorites()
         mask &= df["code"].isin(favs)
 
+    if filters.get("min_change_pct") is not None and "change_pct" in df.columns:
+        mask &= apply_range_filter(
+            df, "change_pct", low=filters["min_change_pct"], include_missing=inc_na
+        )
+
     return df[mask].copy()
 
 
@@ -314,6 +334,19 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
     """サイドバーのスクリーニングUIとローカル更新ボタンを描画する。"""
     st.sidebar.header("スクリーニング条件")
 
+    # プリセットスクリーナー（ワンクリック戦略）
+    st.sidebar.caption("ワンクリック戦略プリセット")
+    preset_choice = st.sidebar.radio(
+        "プリセット",
+        options=["カスタム", *SCREENER_PRESETS.keys()],
+        index=0,
+        label_visibility="collapsed",
+        key="preset_choice",
+    )
+    active_preset = SCREENER_PRESETS.get(preset_choice)
+    if active_preset:
+        st.sidebar.info(f"適用中: {active_preset['description']}")
+
     fav_count = len(get_favorites())
     favorites_only = st.sidebar.toggle(
         f"お気に入りのみ表示（★ {fav_count}）",
@@ -323,32 +356,62 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
 
     include_missing = st.sidebar.toggle(
         "欠損値（NaN）を含む銘柄も表示する",
-        value=True,
+        value=True if not active_preset else active_preset.get("include_missing", True),
         help="赤字・成長株などで PER / ROE / 配当利回りが取得できない銘柄を除外せず表示します。",
+        key=f"inc_na_{preset_choice}",
     )
 
     st.sidebar.subheader("ファンダメンタル指標")
-    use_per = st.sidebar.checkbox("PER 上限で絞る", value=False)
+    use_per = st.sidebar.checkbox(
+        "PER 上限で絞る",
+        value=active_preset.get("use_per", False) if active_preset else False,
+        key=f"use_per_{preset_choice}",
+    )
     per_max = st.sidebar.number_input(
-        "PER 上限（倍）", min_value=0.0, max_value=500.0, value=20.0, step=1.0, disabled=not use_per
+        "PER 上限（倍）",
+        min_value=0.0,
+        max_value=500.0,
+        value=float(active_preset.get("per_max", 20.0)) if active_preset else 20.0,
+        step=1.0,
+        disabled=not use_per,
+        key=f"per_max_{preset_choice}",
     )
 
-    use_pbr = st.sidebar.checkbox("PBR 上限で絞る", value=False)
+    use_pbr = st.sidebar.checkbox(
+        "PBR 上限で絞る",
+        value=active_preset.get("use_pbr", False) if active_preset else False,
+        key=f"use_pbr_{preset_choice}",
+    )
     pbr_max = st.sidebar.number_input(
-        "PBR 上限（倍）", min_value=0.0, max_value=50.0, value=2.0, step=0.1, disabled=not use_pbr
+        "PBR 上限（倍）",
+        min_value=0.0,
+        max_value=50.0,
+        value=float(active_preset.get("pbr_max", 2.0)) if active_preset else 2.0,
+        step=0.1,
+        disabled=not use_pbr,
+        key=f"pbr_max_{preset_choice}",
     )
 
-    use_div = st.sidebar.checkbox("配当利回り 下限で絞る", value=False)
+    use_div = st.sidebar.checkbox(
+        "配当利回り 下限で絞る",
+        value=active_preset.get("use_div", False) if active_preset else False,
+        key=f"use_div_{preset_choice}",
+    )
     div_min = st.sidebar.number_input(
         "配当利回り 下限（%）",
         min_value=0.0,
         max_value=20.0,
-        value=3.0,
+        value=float(active_preset.get("div_min", 3.0)) if active_preset else 3.0,
         step=0.1,
         disabled=not use_div,
+        key=f"div_min_{preset_choice}",
     )
 
-    use_roe = st.sidebar.checkbox("ROE 下限で絞る", value=False)
+    use_roe = st.sidebar.checkbox(
+        "ROE 下限で絞る",
+        value=active_preset.get("use_roe", False) if active_preset else False,
+        key=f"use_roe_{preset_choice}",
+    )
     roe_min = st.sidebar.number_input(
         "ROE 下限（%）",
         min_value=-100.0,
@@ -356,6 +419,7 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
         value=10.0,
         step=1.0,
         disabled=not use_roe,
+        key=f"roe_min_{preset_choice}",
     )
 
     use_vol = st.sidebar.checkbox("出来高 下限で絞る", value=False)
@@ -368,14 +432,19 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
         disabled=not use_vol,
     )
 
-    use_vol_ratio = st.sidebar.checkbox("出来高倍率（25日）下限で絞る", value=False)
+    use_vol_ratio = st.sidebar.checkbox(
+        "出来高倍率（25日）下限で絞る",
+        value=active_preset.get("use_vol_ratio", False) if active_preset else False,
+        key=f"use_vr_{preset_choice}",
+    )
     vol_ratio_min = st.sidebar.number_input(
         "出来高倍率 下限（倍）",
         min_value=0.0,
         max_value=20.0,
-        value=1.0,
+        value=float(active_preset.get("vol_ratio_min", 1.0)) if active_preset else 1.0,
         step=0.1,
         disabled=not use_vol_ratio,
+        key=f"vr_min_{preset_choice}",
     )
 
     def _dynamic_bounds(col: str, default_low: int, default_high: int) -> tuple[int, int]:
@@ -392,13 +461,34 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
     ma25_lo, ma25_hi = _dynamic_bounds("ma25_dev_pct", -50, 50)
     ma75_lo, ma75_hi = _dynamic_bounds("ma75_dev_pct", -60, 60)
 
+    default_rsi = tuple(active_preset.get("rsi_range", (0, 100))) if active_preset else (0, 100)
+    default_ma75_lo = int(active_preset["ma75_min"]) if active_preset and "ma75_min" in active_preset else ma75_lo
+    default_ma75_lo = max(ma75_lo, min(default_ma75_lo, ma75_hi))
+
     st.sidebar.subheader("テクニカル指標")
-    rsi_range = st.sidebar.slider("RSI(14) 範囲", min_value=0, max_value=100, value=(0, 100), step=1)
+    rsi_range = st.sidebar.slider(
+        "RSI(14) 範囲",
+        min_value=0,
+        max_value=100,
+        value=default_rsi,
+        step=1,
+        key=f"rsi_{preset_choice}",
+    )
     ma25_range = st.sidebar.slider(
-        "25日移動平均乖離率（%）", min_value=ma25_lo, max_value=ma25_hi, value=(ma25_lo, ma25_hi), step=1
+        "25日移動平均乖離率（%）",
+        min_value=ma25_lo,
+        max_value=ma25_hi,
+        value=(ma25_lo, ma25_hi),
+        step=1,
+        key=f"ma25_{preset_choice}",
     )
     ma75_range = st.sidebar.slider(
-        "75日移動平均乖離率（%）", min_value=ma75_lo, max_value=ma75_hi, value=(ma75_lo, ma75_hi), step=1
+        "75日移動平均乖離率（%）",
+        min_value=ma75_lo,
+        max_value=ma75_hi,
+        value=(default_ma75_lo, ma75_hi),
+        step=1,
+        key=f"ma75_{preset_choice}",
     )
 
     sectors_available = (
@@ -462,10 +552,13 @@ def render_sidebar(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> dict:
         "ma25_range": ma25_range,
         "ma75_range": ma75_range,
         "sectors": selected_sectors,
+        "min_change_pct": active_preset.get("min_change_pct") if active_preset else None,
     }
 
 
-def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> None:
+def render_list_tab(
+    snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame, history_df: pd.DataFrame
+) -> None:
     """【一覧】タブを描画する。"""
     col1, col2, col3, col4 = st.columns(4)
     latest_date = (
@@ -480,6 +573,32 @@ def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> Non
     col2.metric("登録銘柄数", f"{len(snapshot_df)} 銘柄")
     col3.metric("条件合致数", f"{len(filtered_df)} 銘柄")
     col4.metric("合致銘柄 平均RSI(14)", fmt_metric(avg_rsi, decimals=1))
+
+    # 今日の注目シグナル自動ピックアップ
+    today_signals = detect_today_signals(snapshot_df, history_df)
+    if today_signals:
+        with st.expander(f"今日の注目シグナル（{len(today_signals)}件）", expanded=True):
+            sig_colors = {
+                "danger": ("#ef4444", "rgba(239,68,68,0.12)"),
+                "warning": ("#f59e0b", "rgba(245,158,11,0.12)"),
+                "success": ("#22c55e", "rgba(34,197,94,0.12)"),
+                "info": ("#06b6d4", "rgba(6,182,212,0.12)"),
+            }
+            pills = []
+            for s in today_signals[:18]:
+                border, bg = sig_colors.get(s["severity"], ("#94a3b8", "rgba(148,163,184,0.12)"))
+                pills.append(
+                    f'<span style="display:inline-flex;align-items:center;gap:0.35rem;'
+                    f'padding:0.24rem 0.65rem;border-radius:999px;font-size:0.76rem;'
+                    f'border:1px solid {border};background:{bg};">'
+                    f'<strong>{s["kind"]}</strong> {s["code"]} {s["name"]} ({s["detail"]})</span>'
+                )
+            st.markdown(
+                f'<div style="display:flex;flex-wrap:wrap;gap:0.4rem;">{"".join(pills)}</div>',
+                unsafe_allow_html=True,
+            )
+            if len(today_signals) > 18:
+                st.caption(f"※ 他 {len(today_signals) - 18} 件のシグナルがあります。")
 
     search_query = st.text_input(
         "銘柄コード・銘柄名で検索",
@@ -516,12 +635,16 @@ def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> Non
             "PER(倍)": st.column_config.NumberColumn(format="%.2f"),
             "PBR(倍)": st.column_config.NumberColumn(format="%.2f"),
             "配当利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "配当性向(%)": st.column_config.NumberColumn(format="%.1f%%"),
             "時価総額(億円)": st.column_config.NumberColumn(format="%,.1f"),
             "ROE(%)": st.column_config.NumberColumn(format="%.2f%%"),
             "25日乖離率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
             "75日乖離率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
             "RSI(14)": st.column_config.NumberColumn(format="%.1f"),
             "出来高倍率(25日)": st.column_config.NumberColumn(format="%.2fx"),
+            "52週高値比(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+            "52週安値比(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+            "次回決算日": st.column_config.TextColumn(),
         },
     )
 
@@ -871,6 +994,94 @@ def render_analysis_tab(
             "ファンダメンタル指標で絞り込みかつ欠損値除外（トグルOFF）にした場合は、財務指標が記録された日のみ集計されます。"
         )
 
+    # セクター（業種）別の強弱ランキング & セクター分散グラフ
+    st.divider()
+    sec_left, sec_right = st.columns([3, 2])
+    with sec_left:
+        st.subheader("業種（セクター）別の強弱ランキング")
+        sector_perf = calc_sector_performance(history_df)
+        if sector_perf.empty:
+            st.info("業種別の集計データがまだありません。")
+        else:
+            rank_period = st.radio(
+                "集計期間", options=["騰落1ヶ月", "騰落1週間", "騰落1日"], horizontal=True
+            )
+            perf_sorted = sector_perf.sort_values(rank_period, ascending=True).copy()
+            fig_sec = px.bar(
+                perf_sorted,
+                x=rank_period,
+                y="sector",
+                orientation="h",
+                color=rank_period,
+                color_continuous_scale="RdYlGn",
+                color_continuous_midpoint=0,
+                labels={rank_period: f"平均{rank_period}(%)", "sector": "業種"},
+                text=rank_period,
+            )
+            fig_sec.update_traces(texttemplate="%{text:+.2f}%", textposition="outside")
+            fig_sec.update_layout(
+                height=max(360, len(perf_sorted) * 24),
+                coloraxis_showscale=False,
+                margin=dict(l=10, r=40, t=20, b=20),
+            )
+            st.plotly_chart(fig_sec, use_container_width=True)
+
+            st.dataframe(
+                sector_perf.rename(columns={"sector": "業種"}),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "騰落1日": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "騰落1週間": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "騰落1ヶ月": st.column_config.NumberColumn(format="%+.2f%%"),
+                },
+            )
+
+    with sec_right:
+        st.subheader("セクター分散グラフ")
+        dist_scope = st.radio(
+            "対象",
+            options=["全監視銘柄", "お気に入り（★）", "保有中（株数登録済み）"],
+            horizontal=True,
+        )
+        dist_df = filtered_df.copy()
+        if dist_scope == "お気に入り（★）":
+            dist_df = history_df[["code", "sector"]].drop_duplicates("code")
+            dist_df = dist_df[dist_df["code"].isin(get_favorites())]
+        elif dist_scope == "保有中（株数登録済み）":
+            plan_df = get_trade_plans()
+            held_codes = set(
+                plan_df.loc[pd.to_numeric(plan_df["shares"], errors="coerce").fillna(0) > 0, "code"]
+                .astype(str)
+                .tolist()
+            )
+            dist_df = history_df[["code", "sector"]].drop_duplicates("code")
+            dist_df = dist_df[dist_df["code"].isin(held_codes)]
+
+        if dist_df.empty:
+            st.info(f"「{dist_scope}」に該当する銘柄がありません。")
+        else:
+            sec_counts = (
+                dist_df.assign(sector=dist_df["sector"].fillna("未分類").replace("", "未分類"))
+                .groupby("sector", as_index=False)["code"]
+                .nunique()
+                .rename(columns={"sector": "業種", "code": "銘柄数"})
+            )
+            fig_pie = px.pie(
+                sec_counts,
+                names="業種",
+                values="銘柄数",
+                hole=0.5,
+            )
+            fig_pie.update_traces(textposition="inside", textinfo="percent+label")
+            fig_pie.update_layout(
+                height=390,
+                showlegend=False,
+                margin=dict(l=10, r=10, t=20, b=20),
+            )
+            st.plotly_chart(fig_pie, use_container_width=True)
+            st.caption(f"対象: {len(dist_df)} 銘柄 / {len(sec_counts)} 業種")
+
 
 def render_detail_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None:
     """【個別詳細】タブを描画する。"""
@@ -933,10 +1144,21 @@ def render_detail_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> No
     r2c3.metric("配当利回り（%）", fmt_metric(latest["dividend_yield_pct"], "%", decimals=2))
     r2c4.metric("ROE（%）", fmt_metric(latest["roe_pct"], "%", decimals=2))
 
-    r3c1, r3c2, r3c3 = st.columns(3)
+    r3c1, r3c2, r3c3, r3c4 = st.columns(4)
     r3c1.metric("RSI(14)", fmt_metric(latest["rsi14"], "", decimals=1))
     r3c2.metric("25日乖離率（%）", fmt_metric(latest.get("ma25_dev_pct"), "%", decimals=2))
     r3c3.metric("75日乖離率（%）", fmt_metric(latest.get("ma75_dev_pct"), "%", decimals=2))
+    r3c4.metric("配当性向（%）", fmt_metric(latest.get("payout_ratio_pct"), "%", decimals=1))
+
+    r4c1, r4c2, r4c3 = st.columns(3)
+    r4c1.metric("52週高値比（%）", fmt_metric(latest.get("high_52w_dist_pct"), "%", decimals=1))
+    r4c2.metric("52週安値比（%）", fmt_metric(latest.get("low_52w_dist_pct"), "%", decimals=1))
+    earn_date = str(latest.get("next_earnings_date") or "").strip()
+    days_left = calc_days_until_earnings(earn_date)
+    earn_label = f"{earn_date} (あと{days_left}日)" if days_left is not None else (earn_date or "—")
+    r4c3.metric("次回決算予定日", earn_label)
+    if days_left is not None and days_left <= 14:
+        st.warning(f"決算発表まであと **{days_left}日**（{earn_date}）です。決算またぎの急変動リスクにご注意ください。")
 
     # 1. 株価 + 移動平均線
     st.subheader("株価・移動平均線（25日 / 75日）")
@@ -1456,6 +1678,8 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
         "entry_price",
         "stop_loss",
         "target_price",
+        "shares",
+        "avg_cost",
         "entry_dist_pct",
         "stop_dist_pct",
         "target_dist_pct",
@@ -1480,6 +1704,8 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
             "entry_price": st.column_config.NumberColumn("購入目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
             "stop_loss": st.column_config.NumberColumn("損切ライン(円)", min_value=0.0, step=10.0, format="%,.1f"),
             "target_price": st.column_config.NumberColumn("利確目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
+            "shares": st.column_config.NumberColumn("保有株数", min_value=0, step=100, format="%,d"),
+            "avg_cost": st.column_config.NumberColumn("取得単価(円)", min_value=0.0, step=1.0, format="%,.1f"),
             "entry_dist_pct": st.column_config.NumberColumn("買付まで(%)", format="%+.1f%%"),
             "stop_dist_pct": st.column_config.NumberColumn("損切まで(%)", format="%+.1f%%"),
             "target_dist_pct": st.column_config.NumberColumn("利確まで(%)", format="%+.1f%%"),
@@ -1539,6 +1765,85 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
                     st.rerun()
                 except Exception as err:
                     st.error(f"CSVの読み込みに失敗しました: {err}")
+
+    # 購入株数 & リスク計算ツール（資金管理）
+    st.divider()
+    st.subheader("購入株数＆リスク計算ツール（資金管理）")
+    calc_c1, calc_c2, calc_c3, calc_c4, calc_c5 = st.columns(5)
+    with calc_c1:
+        calc_options = [
+            f"{r['code']} - {r['name']}" for _, r in view_df.iterrows()
+        ]
+        calc_sel = st.selectbox("対象銘柄", options=calc_options, key="pos_calc_stock")
+        calc_code = calc_sel.split(" - ", 1)[0]
+        calc_row = view_df[view_df["code"] == calc_code].iloc[0]
+        default_entry = float(calc_row["entry_price"]) if pd.notna(calc_row["entry_price"]) else (float(calc_row["close"]) if pd.notna(calc_row["close"]) else 1000.0)
+        default_stop = float(calc_row["stop_loss"]) if pd.notna(calc_row["stop_loss"]) else round(default_entry * 0.92, 1)
+        default_target = float(calc_row["target_price"]) if pd.notna(calc_row["target_price"]) else round(default_entry * 1.15, 1)
+    with calc_c2:
+        capital_yen = st.number_input("投資上限額（円）", min_value=10_000, max_value=100_000_000, value=1_000_000, step=100_000)
+    with calc_c3:
+        risk_pct = st.number_input("許容損失率（%）", min_value=0.1, max_value=20.0, value=2.0, step=0.5)
+    with calc_c4:
+        c_entry = st.number_input("購入目安（円）", min_value=1.0, value=default_entry, step=10.0, key=f"c_entry_{calc_code}")
+    with calc_c5:
+        c_stop = st.number_input("損切ライン（円）", min_value=1.0, value=default_stop, step=10.0, key=f"c_stop_{calc_code}")
+    c_target = st.number_input("利確目安（円・任意）", min_value=0.0, value=default_target, step=10.0, key=f"c_target_{calc_code}")
+
+    pos = calc_position_size(capital_yen, risk_pct, c_entry, c_stop, c_target if c_target > 0 else None, lot_size=100)
+    if not pos["valid"]:
+        st.warning(pos["error"])
+    else:
+        p1, p2, p3, p4, p5 = st.columns(5)
+        p1.metric("推奨購入株数", f"{pos['shares']:,} 株")
+        p2.metric("必要資金（円）", f"{pos['investment_yen']:,.0f}")
+        p3.metric("想定最大損失（円）", f"-{pos['max_loss_yen']:,.0f}", delta=f"-{pos['max_loss_pct_of_capital']:.2f}%")
+        p4.metric("想定利益（円）", fmt_metric(pos["expected_profit_yen"], "", decimals=0, comma=True))
+        p5.metric("リスクリワード比", fmt_metric(pos["rr_ratio"], "x", decimals=2))
+
+    # 年間予想配当金 & 評価損益シミュレーター
+    st.divider()
+    st.subheader("年間予想配当金＆評価損益シミュレーター")
+    held_df, pf = calc_portfolio_summary(view_df)
+    if held_df.empty:
+        st.info("上の表で「保有株数」と「取得単価(円)」を入力して「プランを保存」すると、評価損益と年間受取配当金を自動集計します。")
+    else:
+        pf1, pf2, pf3, pf4 = st.columns(4)
+        pf1.metric("評価額合計（円）", f"{pf['total_value']:,.0f}")
+        pf2.metric("評価損益（円）", f"{pf['total_pnl']:+,.0f}", delta=f"{pf['total_pnl_pct']:+.2f}%")
+        pf3.metric("年間予想配当金（円）", f"{pf['total_annual_div']:,.0f}")
+        pf4.metric("取得利回り（YOC）", f"{pf['portfolio_yield_on_cost']:.2f}%")
+
+        st.dataframe(
+            held_df[
+                ["code", "name", "shares", "avg_cost", "close", "pnl_yen", "pnl_pct", "dividend_yield_pct", "yield_on_cost_pct", "annual_div_yen"]
+            ].rename(
+                columns={
+                    "code": "コード",
+                    "name": "銘柄名",
+                    "shares": "保有株数",
+                    "avg_cost": "取得単価(円)",
+                    "close": "現在値(円)",
+                    "pnl_yen": "評価損益(円)",
+                    "pnl_pct": "損益率(%)",
+                    "dividend_yield_pct": "現在利回り(%)",
+                    "yield_on_cost_pct": "取得利回り(%)",
+                    "annual_div_yen": "年間配当(円)",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "保有株数": st.column_config.NumberColumn(format="%,d"),
+                "取得単価(円)": st.column_config.NumberColumn(format="%,.1f"),
+                "現在値(円)": st.column_config.NumberColumn(format="%,.1f"),
+                "評価損益(円)": st.column_config.NumberColumn(format="%+,.0f"),
+                "損益率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                "現在利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "取得利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "年間配当(円)": st.column_config.NumberColumn(format="%,.0f"),
+            },
+        )
 
     # 個別プランのチャート可視化
     if not configured_df.empty and not history_df.empty:
@@ -1636,7 +1941,7 @@ def main() -> None:
     filtered_df = apply_filters(snapshot_df, filters)
 
     with tab_list:
-        render_list_tab(snapshot_df, filtered_df)
+        render_list_tab(snapshot_df, filtered_df, history_df)
     with tab_plan:
         render_plan_tab(snapshot_df, history_df)
     with tab_compare:

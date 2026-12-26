@@ -44,6 +44,7 @@ HISTORY_COLUMNS = [
     "per",
     "pbr",
     "dividend_yield_pct",
+    "payout_ratio_pct",
     "market_cap",
     "roe_pct",
     "ma25",
@@ -52,6 +53,9 @@ HISTORY_COLUMNS = [
     "ma75_dev_pct",
     "rsi14",
     "volume_ratio_25d",
+    "high_52w_dist_pct",
+    "low_52w_dist_pct",
+    "next_earnings_date",
     "fetched_at",
 ]
 
@@ -121,6 +125,59 @@ def normalize_per(info: dict[str, Any]) -> float:
         if np.isfinite(val) and val > 0:
             return val
     return np.nan
+
+
+def normalize_payout_ratio_pct(info: dict[str, Any]) -> float:
+    """配当性向をパーセント(%)で返す。異常値や欠損は NaN。"""
+    raw = safe_float(info.get("payoutRatio"), scale=100.0, decimals=1)
+    if np.isfinite(raw) and 0.0 <= raw <= 500.0:
+        return raw
+    return np.nan
+
+
+def calc_52w_distances(
+    info: dict[str, Any], close_price: float, hist: pd.DataFrame
+) -> tuple[float, float]:
+    """52週高値・安値からの乖離率(%)を返す（info欠損時は取得履歴でフォールバック）。"""
+    if not np.isfinite(close_price) or close_price <= 0:
+        return np.nan, np.nan
+
+    high_52w = safe_float(info.get("fiftyTwoWeekHigh"), decimals=None)
+    low_52w = safe_float(info.get("fiftyTwoWeekLow"), decimals=None)
+
+    if (not np.isfinite(high_52w) or high_52w <= 0) and "High" in hist.columns:
+        high_52w = safe_float(hist["High"].tail(252).max(), decimals=None)
+    if (not np.isfinite(low_52w) or low_52w <= 0) and "Low" in hist.columns:
+        low_52w = safe_float(hist["Low"].tail(252).min(), decimals=None)
+
+    high_dist = (
+        round(((close_price - high_52w) / high_52w) * 100.0, 2)
+        if np.isfinite(high_52w) and high_52w > 0
+        else np.nan
+    )
+    low_dist = (
+        round(((close_price - low_52w) / low_52w) * 100.0, 2)
+        if np.isfinite(low_52w) and low_52w > 0
+        else np.nan
+    )
+    return high_dist, low_dist
+
+
+def extract_next_earnings_date(info: dict[str, Any]) -> str:
+    """info から次回決算予定日（YYYY-MM-DD, JST）を取得する。"""
+    today = datetime.now(JST).date()
+    candidates: list[str] = []
+    for key in ("earningsTimestampStart", "earningsTimestamp", "earningsTimestampEnd"):
+        ts = info.get(key)
+        if ts is None:
+            continue
+        try:
+            dt = datetime.fromtimestamp(float(ts), tz=JST).date()
+            if dt >= today:
+                candidates.append(dt.strftime("%Y-%m-%d"))
+        except (TypeError, ValueError, OSError):
+            continue
+    return min(candidates) if candidates else ""
 
 
 def calculate_rsi_wilder(close: pd.Series, period: int = 14) -> pd.Series:
@@ -239,12 +296,17 @@ def fetch_single_ticker(
             )
             resolved_sector = sector or str(info.get("sector") or "").strip()
 
+            high_52w_dist, low_52w_dist = calc_52w_distances(info, latest_close, hist)
             fundamentals = {
                 "per": normalize_per(info),
                 "pbr": safe_float(info.get("priceToBook"), decimals=2),
                 "dividend_yield_pct": normalize_dividend_yield_pct(info, latest_close),
+                "payout_ratio_pct": normalize_payout_ratio_pct(info),
                 "market_cap": safe_float(info.get("marketCap"), decimals=0),
                 "roe_pct": safe_float(info.get("returnOnEquity"), scale=100.0, decimals=2),
+                "high_52w_dist_pct": high_52w_dist,
+                "low_52w_dist_pct": low_52w_dist,
+                "next_earnings_date": extract_next_earnings_date(info),
             }
 
             if backfill:
@@ -276,6 +338,9 @@ def fetch_single_ticker(
                     "dividend_yield_pct": (
                         fundamentals["dividend_yield_pct"] if is_latest else np.nan
                     ),
+                    "payout_ratio_pct": (
+                        fundamentals["payout_ratio_pct"] if is_latest else np.nan
+                    ),
                     "market_cap": fundamentals["market_cap"] if is_latest else np.nan,
                     "roe_pct": fundamentals["roe_pct"] if is_latest else np.nan,
                     "ma25": safe_float(row.get("ma25"), decimals=2),
@@ -284,6 +349,15 @@ def fetch_single_ticker(
                     "ma75_dev_pct": safe_float(row.get("ma75_dev_pct"), decimals=2),
                     "rsi14": safe_float(row.get("rsi14"), decimals=2),
                     "volume_ratio_25d": safe_float(row.get("volume_ratio_25d"), decimals=2),
+                    "high_52w_dist_pct": (
+                        fundamentals["high_52w_dist_pct"] if is_latest else np.nan
+                    ),
+                    "low_52w_dist_pct": (
+                        fundamentals["low_52w_dist_pct"] if is_latest else np.nan
+                    ),
+                    "next_earnings_date": (
+                        fundamentals["next_earnings_date"] if is_latest else ""
+                    ),
                     "fetched_at": fetched_at,
                 }
                 records.append(record)
