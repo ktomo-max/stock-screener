@@ -1586,8 +1586,42 @@ def persist_trade_plans(plan_df: pd.DataFrame) -> bool:
     return True
 
 
+def _get_risk_rules() -> tuple[float, float]:
+    """個人のデフォルト損切(%)・利確(%)ルールをURLパラメータまたはセッションから取得する。"""
+    if "default_sl_pct" not in st.session_state:
+        raw_sl = st.query_params.get("sl", "8.0")
+        try:
+            st.session_state["default_sl_pct"] = max(0.5, min(50.0, float(raw_sl)))
+        except (TypeError, ValueError):
+            st.session_state["default_sl_pct"] = 8.0
+    if "default_tp_pct" not in st.session_state:
+        raw_tp = st.query_params.get("tp", "15.0")
+        try:
+            st.session_state["default_tp_pct"] = max(0.5, min(200.0, float(raw_tp)))
+        except (TypeError, ValueError):
+            st.session_state["default_tp_pct"] = 15.0
+    return float(st.session_state["default_sl_pct"]), float(st.session_state["default_tp_pct"])
+
+
+def _apply_auto_pct_lines(df: pd.DataFrame, sl_pct: float, tp_pct: float, base_col: str) -> pd.DataFrame:
+    """未設定の損切ライン・利確目安を個人の%ルールから自動計算して補完する。"""
+    out = df.copy()
+    for idx, row in out.iterrows():
+        base = row.get(base_col)
+        if pd.isna(base) or float(base) <= 0:
+            base = row.get("close")
+        if pd.isna(base) or float(base) <= 0:
+            continue
+        base_f = float(base)
+        if pd.isna(row.get("stop_loss")):
+            out.at[idx, "stop_loss"] = round(base_f * (1.0 - sl_pct / 100.0), 1)
+        if pd.isna(row.get("target_price")):
+            out.at[idx, "target_price"] = round(base_f * (1.0 + tp_pct / 100.0), 1)
+    return out
+
+
 def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None:
-    """【監視プラン】タブ（購入目安・損切ライン・利確目安・RR比の管理）を描画する。"""
+    """【監視プラン】タブ（%ルール自動計算・監視銘柄／保有銘柄の分離管理）を描画する。"""
     flash = st.session_state.pop("plan_flash", None)
     if flash:
         level, msg = flash
@@ -1598,31 +1632,99 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
         else:
             st.info(msg)
 
+    # 個人リスクルール設定バー（URLにも自動同期）
+    cur_sl, cur_tp = _get_risk_rules()
+    with st.container(border=True):
+        rc1, rc2, rc3, rc4 = st.columns([1.6, 1.6, 1.8, 2.2])
+        with rc1:
+            sl_pct = st.number_input(
+                "自分の損切ルール（%）",
+                min_value=0.5,
+                max_value=50.0,
+                value=cur_sl,
+                step=0.5,
+                format="%.1f",
+                help="未入力の銘柄に対して、基準価格からこの％下で損切ラインを自動表示します。",
+            )
+        with rc2:
+            tp_pct = st.number_input(
+                "自分の利確ルール（%）",
+                min_value=0.5,
+                max_value=200.0,
+                value=cur_tp,
+                step=0.5,
+                format="%.1f",
+                help="未入力の銘柄に対して、基準価格からこの％上で利確目安を自動表示します。",
+            )
+        with rc3:
+            auto_apply = st.toggle(
+                "％ルールで自動表示",
+                value=True,
+                help="ONにすると、損切・利確が未設定の銘柄にも％ルールから算出した価格を自動表示・判定します。",
+            )
+        with rc4:
+            st.caption(
+                f"自動計算ルール: **損切 -{sl_pct:.1f}% / 利確 +{tp_pct:.1f}%**  \n"
+                "（手動入力した価格がある銘柄は手動値を優先）"
+            )
+
+    if sl_pct != cur_sl or tp_pct != cur_tp:
+        st.session_state["default_sl_pct"] = sl_pct
+        st.session_state["default_tp_pct"] = tp_pct
+        st.query_params["sl"] = f"{sl_pct:.1f}"
+        st.query_params["tp"] = f"{tp_pct:.1f}"
+
     wl_df = load_watchlist_df()
     plan_df = get_trade_plans()
     view_df = build_plan_view_df(wl_df, snapshot_df, plan_df)
 
-    # KPIサマリー
-    configured_mask = (
-        view_df["entry_price"].notna()
-        | view_df["stop_loss"].notna()
-        | view_df["target_price"].notna()
-        | (view_df["memo"].astype(str).str.strip() != "")
-        | (view_df["status"] != "監視中")
+    # 監視銘柄と保有銘柄を分離
+    is_held_mask = (view_df["status"] == "保有中") | (
+        pd.to_numeric(view_df["shares"], errors="coerce").fillna(0) > 0
     )
-    configured_df = view_df[configured_mask]
-    buy_ready_count = int(view_df["signal"].isin(["買いゾーン", "買付接近"]).sum())
-    stop_hit_count = int((view_df["signal"] == "損切到達").sum())
-    avg_rr = view_df["rr_ratio"].dropna().mean() if view_df["rr_ratio"].notna().any() else None
 
+    if auto_apply:
+        watch_base = _apply_auto_pct_lines(view_df[~is_held_mask].copy(), sl_pct, tp_pct, "entry_price")
+        held_base = _apply_auto_pct_lines(view_df[is_held_mask].copy(), sl_pct, tp_pct, "avg_cost")
+        # 自動補完後の価格で距離(%)・RR比・判定を再計算
+        for sub_df in (watch_base, held_base):
+            if not sub_df.empty:
+                from src.plan_store import calc_distance_pct, calc_risk_reward, classify_signal
+                for idx, r in sub_df.iterrows():
+                    sig = classify_signal(r.get("close"), r.get("entry_price"), r.get("stop_loss"), r.get("target_price"), str(r.get("status", "監視中")))
+                    sub_df.at[idx, "signal"] = sig.label
+                    sub_df.at[idx, "signal_severity"] = sig.severity
+                    sub_df.at[idx, "entry_dist_pct"] = calc_distance_pct(r.get("close"), r.get("entry_price"))
+                    sub_df.at[idx, "stop_dist_pct"] = calc_distance_pct(r.get("close"), r.get("stop_loss"))
+                    sub_df.at[idx, "target_dist_pct"] = calc_distance_pct(r.get("close"), r.get("target_price"))
+                    sub_df.at[idx, "rr_ratio"] = calc_risk_reward(r.get("entry_price"), r.get("stop_loss"), r.get("target_price"))
+        combined_view = pd.concat([watch_base, held_base], ignore_index=True).sort_values("code").reset_index(drop=True)
+    else:
+        watch_base = view_df[~is_held_mask].copy()
+        held_base = view_df[is_held_mask].copy()
+        combined_view = view_df.copy()
+
+    configured_mask = (
+        combined_view["entry_price"].notna()
+        | combined_view["stop_loss"].notna()
+        | combined_view["target_price"].notna()
+        | (combined_view["memo"].astype(str).str.strip() != "")
+        | (combined_view["status"] != "監視中")
+        | (pd.to_numeric(combined_view["shares"], errors="coerce").fillna(0) > 0)
+    )
+    configured_df = combined_view[configured_mask]
+
+    # 全体KPIサマリー
+    buy_ready_count = int(watch_base["signal"].isin(["買いゾーン", "買付接近"]).sum()) if not watch_base.empty else 0
+    stop_hit_count = int((combined_view["signal"] == "損切到達").sum()) if not combined_view.empty else 0
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("プラン設定済み", f"{len(configured_df)} 銘柄")
-    k2.metric("買いゾーン / 接近", f"{buy_ready_count} 銘柄")
-    k3.metric("損切ライン到達", f"{stop_hit_count} 銘柄")
-    k4.metric("平均 RR比", fmt_metric(avg_rr, "x", decimals=2))
+    k1.metric("監視銘柄", f"{len(watch_base)} 銘柄")
+    k2.metric("保有銘柄", f"{len(held_base)} 銘柄")
+    k3.metric("買いゾーン / 接近", f"{buy_ready_count} 銘柄")
+    k4.metric("損切ライン到達", f"{stop_hit_count} 銘柄")
 
-    # アクションが必要な銘柄のアラートバッジ
-    alert_df = view_df[view_df["signal"].isin(["損切到達", "買いゾーン", "買付接近", "利確圏"])].copy()
+    # アラートバッジ
+    alert_df = combined_view[combined_view["signal"].isin(["損切到達", "買いゾーン", "買付接近", "利確圏"])].copy()
     if not alert_df.empty:
         color_map = {
             "danger": ("#ef4444", "rgba(239,68,68,0.12)"),
@@ -1631,116 +1733,43 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
             "info": ("#06b6d4", "rgba(6,182,212,0.12)"),
         }
         pills = []
-        for _, r in alert_df.iterrows():
+        for _, r in alert_df.head(20).iterrows():
             border, bg = color_map.get(r["signal_severity"], ("#94a3b8", "rgba(148,163,184,0.12)"))
             close_txt = f"{r['close']:,.1f}円" if pd.notna(r["close"]) else "—"
             pills.append(
                 f'<span style="display:inline-flex;align-items:center;gap:0.4rem;'
-                f'padding:0.28rem 0.7rem;border-radius:999px;font-size:0.78rem;font-weight:500;'
+                f'padding:0.26rem 0.68rem;border-radius:999px;font-size:0.76rem;font-weight:500;'
                 f'border:1px solid {border};background:{bg};">'
                 f'<strong>{r["signal"]}</strong> {r["code"]} {r["name"]} ({close_txt})</span>'
             )
         st.markdown(
-            f'<div style="display:flex;flex-wrap:wrap;gap:0.45rem;margin:0.4rem 0 0.8rem 0;">'
+            f'<div style="display:flex;flex-wrap:wrap;gap:0.42rem;margin:0.35rem 0 0.7rem 0;">'
             f'{"".join(pills)}</div>',
             unsafe_allow_html=True,
         )
 
-    # フィルタ行
-    f1, f2, f3 = st.columns([2, 2, 2])
-    with f1:
-        only_configured = st.toggle("プラン設定済みのみ表示", value=False)
-    with f2:
-        status_filter = st.selectbox("ステータスで絞る", options=["すべて"] + STATUS_OPTIONS, index=0)
-    with f3:
-        plan_search = st.text_input("コード・銘柄名で絞る", key="plan_search", placeholder="例: 8306, 三井物産").strip()
-
-    show_df = view_df.copy()
-    if only_configured:
-        show_df = show_df[configured_mask]
-    if status_filter != "すべて":
-        show_df = show_df[show_df["status"] == status_filter]
-    if plan_search:
-        q = plan_search.lower()
-        show_df = show_df[
-            show_df["code"].str.lower().str.contains(q, na=False)
-            | show_df["name"].str.lower().str.contains(q, na=False)
-        ]
-
-    st.caption("`ステータス`・`購入目安(円)`・`損切ライン(円)`・`利確目安(円)`・`戦略メモ` を直接編集し、**「プランを保存」** を押してください。距離(%)・RR比・判定は保存後に自動再計算されます。")
-
-    edit_cols = [
-        "code",
-        "name",
-        "signal",
-        "status",
-        "close",
-        "entry_price",
-        "stop_loss",
-        "target_price",
-        "shares",
-        "avg_cost",
-        "entry_dist_pct",
-        "stop_dist_pct",
-        "target_dist_pct",
-        "rr_ratio",
-        "memo",
-    ]
-    editable_df = show_df[edit_cols].reset_index(drop=True)
-    readonly_cols = ["code", "name", "signal", "close", "entry_dist_pct", "stop_dist_pct", "target_dist_pct", "rr_ratio"]
-
-    edited = st.data_editor(
-        editable_df,
-        use_container_width=True,
-        hide_index=True,
-        disabled=readonly_cols,
-        key="trade_plan_editor",
-        column_config={
-            "code": st.column_config.TextColumn("コード", width="small"),
-            "name": st.column_config.TextColumn("銘柄名"),
-            "signal": st.column_config.TextColumn("判定", width="small"),
-            "status": st.column_config.SelectboxColumn("ステータス", options=STATUS_OPTIONS, required=True),
-            "close": st.column_config.NumberColumn("現在値(円)", format="%,.1f"),
-            "entry_price": st.column_config.NumberColumn("購入目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
-            "stop_loss": st.column_config.NumberColumn("損切ライン(円)", min_value=0.0, step=10.0, format="%,.1f"),
-            "target_price": st.column_config.NumberColumn("利確目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
-            "shares": st.column_config.NumberColumn("保有株数", min_value=0, step=100, format="%,d"),
-            "avg_cost": st.column_config.NumberColumn("取得単価(円)", min_value=0.0, step=1.0, format="%,.1f"),
-            "entry_dist_pct": st.column_config.NumberColumn("買付まで(%)", format="%+.1f%%"),
-            "stop_dist_pct": st.column_config.NumberColumn("損切まで(%)", format="%+.1f%%"),
-            "target_dist_pct": st.column_config.NumberColumn("利確まで(%)", format="%+.1f%%"),
-            "rr_ratio": st.column_config.NumberColumn("RR比", format="%.2fx"),
-            "memo": st.column_config.TextColumn("戦略メモ", width="large"),
-        },
-    )
-
-    b1, b2, _ = st.columns([1.4, 1.8, 3])
-    with b1:
-        save_clicked = st.button("プランを保存", type="primary", use_container_width=True)
-    with b2:
-        export_csv = plan_df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "プランCSVをバックアップ",
-            data=export_csv,
-            file_name="trade_plan.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-
-    if save_clicked:
-        # フィルタ非表示中の既存プランを保持したまま差分マージ
-        visible_codes = set(edited["code"].astype(str).str.upper().tolist())
+    def _save_edited_subset(edited_sub: pd.DataFrame) -> None:
+        visible_codes = set(edited_sub["code"].astype(str).str.upper().tolist())
         hidden_plans = plan_df[~plan_df["code"].isin(visible_codes)].copy()
-        updated_visible = extract_edited_plans(edited, plan_df)
-        merged_plans = normalize_plan_df(pd.concat([hidden_plans, updated_visible], ignore_index=True))
 
+        # 分離タブで非表示の列（例：保有側のentry_price、監視側のshares/avg_cost）を既存値から補完
+        merged_input = edited_sub.copy()
+        if not plan_df.empty:
+            prev_idx = plan_df.set_index("code")
+            for col in ("entry_price", "stop_loss", "target_price", "shares", "avg_cost", "memo"):
+                if col not in merged_input.columns:
+                    merged_input[col] = merged_input["code"].map(
+                        lambda c, _col=col: prev_idx.at[c, _col] if c in prev_idx.index else None
+                    )
+
+        updated_visible = extract_edited_plans(merged_input, plan_df)
+        merged_plans = normalize_plan_df(pd.concat([hidden_plans, updated_visible], ignore_index=True))
         warnings = validate_plan_rows(merged_plans)
         persisted = persist_trade_plans(merged_plans)
-
         if warnings:
             st.session_state["plan_flash"] = (
                 "warning",
-                "プランを保存しましたが、以下を確認してください:\n- " + "\n- ".join(warnings),
+                "保存しましたが、以下を確認してください:\n- " + "\n- ".join(warnings),
             )
         elif persisted:
             st.session_state["plan_flash"] = (
@@ -1754,41 +1783,189 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
             )
         st.rerun()
 
+    # 監視銘柄 と 保有銘柄 を別タブに分離
+    sub_watch, sub_held = st.tabs([f"監視銘柄（{len(watch_base)}）", f"保有銘柄（{len(held_base)}）"])
+
+    with sub_watch:
+        wf1, wf2 = st.columns([2, 3])
+        with wf1:
+            watch_only_entry = st.toggle("購入目安・メモ設定済みのみ", value=False, key="watch_only_entry")
+        with wf2:
+            watch_search = st.text_input("コード・銘柄名で絞る", key="watch_search", placeholder="例: 8306, 三井物産").strip()
+
+        w_show = watch_base.copy()
+        if watch_only_entry:
+            w_show = w_show[w_show["entry_price"].notna() | (w_show["memo"].astype(str).str.strip() != "")]
+        if watch_search:
+            q = watch_search.lower()
+            w_show = w_show[
+                w_show["code"].str.lower().str.contains(q, na=False)
+                | w_show["name"].str.lower().str.contains(q, na=False)
+            ]
+
+        st.caption("ステータスを **`保有中`** に変更して保存すると、自動で「保有銘柄」タブへ移動します。")
+        w_cols = [
+            "code", "name", "signal", "status", "close",
+            "entry_price", "stop_loss", "target_price",
+            "entry_dist_pct", "stop_dist_pct", "target_dist_pct", "rr_ratio", "memo",
+        ]
+        w_readonly = ["code", "name", "signal", "close", "entry_dist_pct", "stop_dist_pct", "target_dist_pct", "rr_ratio"]
+        w_edited = st.data_editor(
+            w_show[w_cols].reset_index(drop=True),
+            use_container_width=True,
+            hide_index=True,
+            disabled=w_readonly,
+            key="watch_plan_editor",
+            column_config={
+                "code": st.column_config.TextColumn("コード", width="small"),
+                "name": st.column_config.TextColumn("銘柄名"),
+                "signal": st.column_config.TextColumn("判定", width="small"),
+                "status": st.column_config.SelectboxColumn("ステータス", options=STATUS_OPTIONS, required=True),
+                "close": st.column_config.NumberColumn("現在値(円)", format="%,.1f"),
+                "entry_price": st.column_config.NumberColumn("購入目安(円)", min_value=0.0, step=10.0, format="%,.1f"),
+                "stop_loss": st.column_config.NumberColumn(f"損切ライン(円) [-{sl_pct:.1f}%]", min_value=0.0, step=10.0, format="%,.1f"),
+                "target_price": st.column_config.NumberColumn(f"利確目安(円) [+{tp_pct:.1f}%]", min_value=0.0, step=10.0, format="%,.1f"),
+                "entry_dist_pct": st.column_config.NumberColumn("買付まで(%)", format="%+.1f%%"),
+                "stop_dist_pct": st.column_config.NumberColumn("損切まで(%)", format="%+.1f%%"),
+                "target_dist_pct": st.column_config.NumberColumn("利確まで(%)", format="%+.1f%%"),
+                "rr_ratio": st.column_config.NumberColumn("RR比", format="%.2fx"),
+                "memo": st.column_config.TextColumn("戦略メモ", width="large"),
+            },
+        )
+        if st.button("監視銘柄プランを保存", type="primary", key="save_watch_btn"):
+            _save_edited_subset(w_edited)
+
+    with sub_held:
+        held_calc_df, pf = calc_portfolio_summary(held_base)
+        if not held_calc_df.empty:
+            pf1, pf2, pf3, pf4 = st.columns(4)
+            pf1.metric("評価額合計（円）", f"{pf['total_value']:,.0f}")
+            pf2.metric("評価損益（円）", f"{pf['total_pnl']:+,.0f}", delta=f"{pf['total_pnl_pct']:+.2f}%")
+            pf3.metric("年間予想配当金（円）", f"{pf['total_annual_div']:,.0f}")
+            pf4.metric("取得利回り（YOC）", f"{pf['portfolio_yield_on_cost']:.2f}%")
+
+        if held_base.empty:
+            st.info("まだ保有銘柄がありません。「監視銘柄」タブでステータスを「保有中」に変更して保存するか、下のクイック登録から追加してください。")
+        else:
+            st.caption("`保有株数`・`取得単価(円)`・`損切ライン`・`利確目安` を管理できます。`監視中` に戻して保存すると監視銘柄タブへ戻ります。")
+            h_disp = held_base.copy()
+            if not held_calc_df.empty:
+                calc_merge = held_calc_df[["code", "pnl_yen", "pnl_pct", "yield_on_cost_pct", "annual_div_yen"]]
+                h_disp = h_disp.merge(calc_merge, on="code", how="left")
+            else:
+                for col in ("pnl_yen", "pnl_pct", "yield_on_cost_pct", "annual_div_yen"):
+                    h_disp[col] = pd.NA
+
+            h_cols = [
+                "code", "name", "signal", "status", "close",
+                "shares", "avg_cost", "stop_loss", "target_price",
+                "pnl_yen", "pnl_pct", "yield_on_cost_pct", "annual_div_yen", "memo",
+            ]
+            h_readonly = ["code", "name", "signal", "close", "pnl_yen", "pnl_pct", "yield_on_cost_pct", "annual_div_yen"]
+            h_edited = st.data_editor(
+                h_disp[h_cols].reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+                disabled=h_readonly,
+                key="held_plan_editor",
+                column_config={
+                    "code": st.column_config.TextColumn("コード", width="small"),
+                    "name": st.column_config.TextColumn("銘柄名"),
+                    "signal": st.column_config.TextColumn("判定", width="small"),
+                    "status": st.column_config.SelectboxColumn("ステータス", options=STATUS_OPTIONS, required=True),
+                    "close": st.column_config.NumberColumn("現在値(円)", format="%,.1f"),
+                    "shares": st.column_config.NumberColumn("保有株数", min_value=0, step=100, format="%,d"),
+                    "avg_cost": st.column_config.NumberColumn("取得単価(円)", min_value=0.0, step=1.0, format="%,.1f"),
+                    "stop_loss": st.column_config.NumberColumn(f"損切ライン(円) [-{sl_pct:.1f}%]", min_value=0.0, step=10.0, format="%,.1f"),
+                    "target_price": st.column_config.NumberColumn(f"利確目安(円) [+{tp_pct:.1f}%]", min_value=0.0, step=10.0, format="%,.1f"),
+                    "pnl_yen": st.column_config.NumberColumn("評価損益(円)", format="%+,.0f"),
+                    "pnl_pct": st.column_config.NumberColumn("損益率(%)", format="%+.2f%%"),
+                    "yield_on_cost_pct": st.column_config.NumberColumn("取得利回り(%)", format="%.2f%%"),
+                    "annual_div_yen": st.column_config.NumberColumn("年間配当(円)", format="%,.0f"),
+                    "memo": st.column_config.TextColumn("戦略メモ", width="large"),
+                },
+            )
+            if st.button("保有銘柄を保存", type="primary", key="save_held_btn"):
+                _save_edited_subset(h_edited)
+
+        # 保有銘柄クイック追加
+        with st.expander("保有銘柄をクイック追加"):
+            add_pool = watch_base if not watch_base.empty else view_df
+            if not add_pool.empty:
+                with st.form("quick_add_holding_form"):
+                    qc1, qc2, qc3 = st.columns([2.5, 1.2, 1.5])
+                    with qc1:
+                        q_opts = [f"{r['code']} - {r['name']}" for _, r in add_pool.iterrows()]
+                        q_sel = st.selectbox("銘柄", options=q_opts)
+                    with qc2:
+                        q_shares = st.number_input("保有株数", min_value=1, value=100, step=100)
+                    with qc3:
+                        q_code_preview = q_sel.split(" - ", 1)[0]
+                        q_close_row = add_pool[add_pool["code"] == q_code_preview].iloc[0]
+                        q_def_cost = float(q_close_row["close"]) if pd.notna(q_close_row["close"]) else 1000.0
+                        q_cost = st.number_input("取得単価（円）", min_value=1.0, value=q_def_cost, step=1.0)
+                    if st.form_submit_button("保有銘柄に追加", type="primary"):
+                        q_code = q_sel.split(" - ", 1)[0]
+                        base_row = pd.DataFrame([{
+                            "code": q_code,
+                            "status": "保有中",
+                            "entry_price": q_close_row.get("entry_price"),
+                            "stop_loss": q_close_row.get("stop_loss"),
+                            "target_price": q_close_row.get("target_price"),
+                            "shares": q_shares,
+                            "avg_cost": q_cost,
+                            "memo": str(q_close_row.get("memo") or ""),
+                        }])
+                        merged = normalize_plan_df(pd.concat([plan_df[plan_df["code"] != q_code], extract_edited_plans(base_row, plan_df)], ignore_index=True))
+                        persist_trade_plans(merged)
+                        st.session_state["plan_flash"] = ("success", f"`{q_code}` を保有銘柄に追加しました（{q_shares:,}株 @ {q_cost:,.1f}円）。")
+                        st.rerun()
+
+    # バックアップ / 復元
+    b_dl, b_up = st.columns([1.8, 4])
+    with b_dl:
+        export_csv = plan_df.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "プランCSVをバックアップ",
+            data=export_csv,
+            file_name="trade_plan.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
     if is_cloud_environment():
-        with st.expander("バックアップCSVから復元（クラウド版向け）"):
-            uploaded = st.file_uploader("trade_plan.csv をアップロード", type=["csv"], key="plan_upload")
-            if uploaded is not None:
-                try:
-                    loaded = normalize_plan_df(pd.read_csv(uploaded, encoding="utf-8-sig"))
-                    persist_trade_plans(loaded)
-                    st.session_state["plan_flash"] = ("success", f"{len(loaded)}銘柄のプランを読み込みました。")
-                    st.rerun()
-                except Exception as err:
-                    st.error(f"CSVの読み込みに失敗しました: {err}")
+        with b_up:
+            with st.expander("バックアップCSVから復元（クラウド版向け）"):
+                uploaded = st.file_uploader("trade_plan.csv をアップロード", type=["csv"], key="plan_upload")
+                if uploaded is not None:
+                    try:
+                        loaded = normalize_plan_df(pd.read_csv(uploaded, encoding="utf-8-sig"))
+                        persist_trade_plans(loaded)
+                        st.session_state["plan_flash"] = ("success", f"{len(loaded)}銘柄のプランを読み込みました。")
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"CSVの読み込みに失敗しました: {err}")
 
     # 購入株数 & リスク計算ツール（資金管理）
     st.divider()
     st.subheader("購入株数＆リスク計算ツール（資金管理）")
     calc_c1, calc_c2, calc_c3, calc_c4, calc_c5 = st.columns(5)
     with calc_c1:
-        calc_options = [
-            f"{r['code']} - {r['name']}" for _, r in view_df.iterrows()
-        ]
+        calc_options = [f"{r['code']} - {r['name']}" for _, r in combined_view.iterrows()]
         calc_sel = st.selectbox("対象銘柄", options=calc_options, key="pos_calc_stock")
         calc_code = calc_sel.split(" - ", 1)[0]
-        calc_row = view_df[view_df["code"] == calc_code].iloc[0]
+        calc_row = combined_view[combined_view["code"] == calc_code].iloc[0]
         default_entry = float(calc_row["entry_price"]) if pd.notna(calc_row["entry_price"]) else (float(calc_row["close"]) if pd.notna(calc_row["close"]) else 1000.0)
-        default_stop = float(calc_row["stop_loss"]) if pd.notna(calc_row["stop_loss"]) else round(default_entry * 0.92, 1)
-        default_target = float(calc_row["target_price"]) if pd.notna(calc_row["target_price"]) else round(default_entry * 1.15, 1)
+        default_stop = float(calc_row["stop_loss"]) if pd.notna(calc_row["stop_loss"]) else round(default_entry * (1.0 - sl_pct / 100.0), 1)
+        default_target = float(calc_row["target_price"]) if pd.notna(calc_row["target_price"]) else round(default_entry * (1.0 + tp_pct / 100.0), 1)
     with calc_c2:
         capital_yen = st.number_input("投資上限額（円）", min_value=10_000, max_value=100_000_000, value=1_000_000, step=100_000)
     with calc_c3:
         risk_pct = st.number_input("許容損失率（%）", min_value=0.1, max_value=20.0, value=2.0, step=0.5)
     with calc_c4:
-        c_entry = st.number_input("購入目安（円）", min_value=1.0, value=default_entry, step=10.0, key=f"c_entry_{calc_code}")
+        c_entry = st.number_input("購入目安（円）", min_value=1.0, value=default_entry, step=10.0, key=f"c_entry_{calc_code}_{sl_pct:.1f}")
     with calc_c5:
-        c_stop = st.number_input("損切ライン（円）", min_value=1.0, value=default_stop, step=10.0, key=f"c_stop_{calc_code}")
-    c_target = st.number_input("利確目安（円・任意）", min_value=0.0, value=default_target, step=10.0, key=f"c_target_{calc_code}")
+        c_stop = st.number_input("損切ライン（円）", min_value=1.0, value=default_stop, step=10.0, key=f"c_stop_{calc_code}_{sl_pct:.1f}")
+    c_target = st.number_input("利確目安（円・任意）", min_value=0.0, value=default_target, step=10.0, key=f"c_target_{calc_code}_{tp_pct:.1f}")
 
     pos = calc_position_size(capital_yen, risk_pct, c_entry, c_stop, c_target if c_target > 0 else None, lot_size=100)
     if not pos["valid"]:
@@ -1800,50 +1977,6 @@ def render_plan_tab(snapshot_df: pd.DataFrame, history_df: pd.DataFrame) -> None
         p3.metric("想定最大損失（円）", f"-{pos['max_loss_yen']:,.0f}", delta=f"-{pos['max_loss_pct_of_capital']:.2f}%")
         p4.metric("想定利益（円）", fmt_metric(pos["expected_profit_yen"], "", decimals=0, comma=True))
         p5.metric("リスクリワード比", fmt_metric(pos["rr_ratio"], "x", decimals=2))
-
-    # 年間予想配当金 & 評価損益シミュレーター
-    st.divider()
-    st.subheader("年間予想配当金＆評価損益シミュレーター")
-    held_df, pf = calc_portfolio_summary(view_df)
-    if held_df.empty:
-        st.info("上の表で「保有株数」と「取得単価(円)」を入力して「プランを保存」すると、評価損益と年間受取配当金を自動集計します。")
-    else:
-        pf1, pf2, pf3, pf4 = st.columns(4)
-        pf1.metric("評価額合計（円）", f"{pf['total_value']:,.0f}")
-        pf2.metric("評価損益（円）", f"{pf['total_pnl']:+,.0f}", delta=f"{pf['total_pnl_pct']:+.2f}%")
-        pf3.metric("年間予想配当金（円）", f"{pf['total_annual_div']:,.0f}")
-        pf4.metric("取得利回り（YOC）", f"{pf['portfolio_yield_on_cost']:.2f}%")
-
-        st.dataframe(
-            held_df[
-                ["code", "name", "shares", "avg_cost", "close", "pnl_yen", "pnl_pct", "dividend_yield_pct", "yield_on_cost_pct", "annual_div_yen"]
-            ].rename(
-                columns={
-                    "code": "コード",
-                    "name": "銘柄名",
-                    "shares": "保有株数",
-                    "avg_cost": "取得単価(円)",
-                    "close": "現在値(円)",
-                    "pnl_yen": "評価損益(円)",
-                    "pnl_pct": "損益率(%)",
-                    "dividend_yield_pct": "現在利回り(%)",
-                    "yield_on_cost_pct": "取得利回り(%)",
-                    "annual_div_yen": "年間配当(円)",
-                }
-            ),
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "保有株数": st.column_config.NumberColumn(format="%,d"),
-                "取得単価(円)": st.column_config.NumberColumn(format="%,.1f"),
-                "現在値(円)": st.column_config.NumberColumn(format="%,.1f"),
-                "評価損益(円)": st.column_config.NumberColumn(format="%+,.0f"),
-                "損益率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                "現在利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
-                "取得利回り(%)": st.column_config.NumberColumn(format="%.2f%%"),
-                "年間配当(円)": st.column_config.NumberColumn(format="%,.0f"),
-            },
-        )
 
     # 個別プランのチャート可視化
     if not configured_df.empty and not history_df.empty:
