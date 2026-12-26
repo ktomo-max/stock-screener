@@ -944,7 +944,20 @@ def remove_code_from_data_csvs(code: str) -> None:
 
 
 def render_watchlist_tab() -> None:
-    """【銘柄管理】タブ（watchlist.csv の確認・追加・削除）を描画する。"""
+    """【銘柄管理】タブ（お気に入り・watchlist.csv の確認・追加・削除）を描画する。"""
+    # st.rerun() 後に結果メッセージを表示するためのフラッシュ処理
+    flash = st.session_state.pop("watchlist_flash", None)
+    if flash:
+        level, message = flash
+        if level == "success":
+            st.success(message)
+        elif level == "warning":
+            st.warning(message)
+        else:
+            st.info(message)
+
+    wl_df = load_watchlist_df()
+
     st.subheader("お気に入り銘柄の管理（★）")
     favs = get_favorites()
     if wl_df.empty:
@@ -978,19 +991,6 @@ def render_watchlist_tab() -> None:
 
     st.divider()
     st.subheader("監視銘柄リスト（data/watchlist.csv）")
-
-    # st.rerun() 後に結果メッセージを表示するためのフラッシュ処理
-    flash = st.session_state.pop("watchlist_flash", None)
-    if flash:
-        level, message = flash
-        if level == "success":
-            st.success(message)
-        elif level == "warning":
-            st.warning(message)
-        else:
-            st.info(message)
-
-    wl_df = load_watchlist_df()
 
     if is_cloud_environment():
         st.info(
