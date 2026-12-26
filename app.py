@@ -465,15 +465,20 @@ def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> Non
 
     display_cols = [c for c in DISPLAY_COL_LABELS if c in display_df.columns]
     favs = get_favorites()
-    table_df = display_df[display_cols].rename(columns=DISPLAY_COL_LABELS)
-    table_df.insert(0, "★", display_df["code"].map(lambda c: "★" if c in favs else ""))
+    table_df = display_df[display_cols].rename(columns=DISPLAY_COL_LABELS).reset_index(drop=True)
+    visible_codes = display_df["code"].reset_index(drop=True)
+    table_df.insert(0, "★", visible_codes.isin(favs))
 
-    st.dataframe(
+    st.caption("表の左端「★」にチェックを入れると、その場で**お気に入り登録・解除**ができます。")
+    readonly_cols = [c for c in table_df.columns if c != "★"]
+    edited_df = st.data_editor(
         table_df,
         use_container_width=True,
         hide_index=True,
+        disabled=readonly_cols,
+        key="list_fav_editor",
         column_config={
-            "★": st.column_config.TextColumn(width="small"),
+            "★": st.column_config.CheckboxColumn("★", help="お気に入り登録", default=False, width="small"),
             "終値(円)": st.column_config.NumberColumn(format="%,.1f"),
             "出来高": st.column_config.NumberColumn(format="%,d"),
             "前日比(%)": st.column_config.NumberColumn(format="%+.2f%%"),
@@ -489,7 +494,19 @@ def render_list_tab(snapshot_df: pd.DataFrame, filtered_df: pd.DataFrame) -> Non
         },
     )
 
-    csv_bytes = table_df.to_csv(index=False).encode("utf-8-sig")
+    visible_code_set = set(visible_codes.tolist())
+    current_visible_favs = favs & visible_code_set
+    edited_fav_mask = edited_df["★"].fillna(False).astype(bool)
+    new_visible_favs = set(edited_df.loc[edited_fav_mask, "コード"].astype(str).str.upper().tolist())
+
+    if new_visible_favs != current_visible_favs:
+        updated_favs = (favs - visible_code_set) | new_visible_favs
+        save_favorites(updated_favs)
+        st.rerun()
+
+    export_df = edited_df.copy()
+    export_df["★"] = export_df["★"].map(lambda x: "★" if x else "")
+    csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
         label="絞り込み結果をCSVダウンロード",
         data=csv_bytes,
